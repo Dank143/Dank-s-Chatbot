@@ -182,9 +182,70 @@ def _to_parts(content: ApiContent) -> list[dict[str, Any]]:
     return content if isinstance(content, list) else [{"type": "text", "text": content}]
 
 
-def reasoning_controls(reasoning: str | None) -> tuple[dict[str, Any], str | None]:
-    """Map a model's YAML `reasoning` tag to (extra create() kwargs, system suffix)."""
-    return {}, None
+NIM_DISABLE_THINKING_BODY: dict[str, Any] = {
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+NIM_REASONING_EFFORT: str = "low"
+ALLOWED_REASONING_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
+# Per-model override populated if a NIM model rejects `chat_template_kwargs` or `reasoning_effort` with 400/422.
+_MODEL_CREATE_KWARGS_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def provider_create_kwargs(
+    provider: str,
+    model: str | None = None,
+    reasoning: str | None = None,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Return provider-specific extra kwargs for chat.completions.create()."""
+    if provider != "nim":
+        return {}
+    effort = reasoning_effort if reasoning_effort in ALLOWED_REASONING_EFFORTS else NIM_REASONING_EFFORT
+    if model and model in _MODEL_CREATE_KWARGS_CACHE:
+        cached = dict(_MODEL_CREATE_KWARGS_CACHE[model])
+        if "reasoning_effort" in cached:
+            cached["reasoning_effort"] = effort
+        return cached
+    if reasoning == "low":
+        return {"reasoning_effort": reasoning_effort if reasoning_effort in ALLOWED_REASONING_EFFORTS else "low"}
+    if reasoning == "off":
+        return {"extra_body": NIM_DISABLE_THINKING_BODY}
+    return {
+        "reasoning_effort": effort,
+        "extra_body": NIM_DISABLE_THINKING_BODY,
+    }
+
+
+def _fallback_create_kwargs(exc: Exception, create_kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    """If a provider rejects thinking/reasoning kwargs with 400/422, return reduced fallback kwargs."""
+    if not create_kwargs or getattr(exc, "status_code", None) not in (400, 422):
+        return None
+    msg = str(exc).lower()
+    reduced = dict(create_kwargs)
+    if ("chat_template_kwargs" in msg or "enable_thinking" in msg) and "extra_body" in reduced:
+        reduced.pop("extra_body", None)
+        return reduced
+    if "reasoning_effort" in msg and "reasoning_effort" in reduced:
+        reduced.pop("reasoning_effort", None)
+        return reduced
+    # Generic 400/422: drop disable-thinking first so reasoning_effort remains as fallback.
+    if "extra_body" in reduced:
+        reduced.pop("extra_body", None)
+        return reduced
+    if "reasoning_effort" in reduced:
+        reduced.pop("reasoning_effort", None)
+        return reduced
+    return None
+
+
+def reasoning_controls(
+    reasoning: str | None,
+    provider: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Map a model's provider / YAML `reasoning` tag to (extra create() kwargs, system suffix)."""
+    return provider_create_kwargs(provider or "", model=model, reasoning=reasoning, reasoning_effort=reasoning_effort), None
 
 
 def build_messages(
@@ -192,6 +253,7 @@ def build_messages(
     system_prompt: str | None,
     today: str | None = None,
     extra_system: str | None = None,
+    document_context: str = "",
 ) -> list[ApiMessage]:
     """Convert DB history rows into OpenAI-format messages list."""
     rows = list(history)
@@ -208,11 +270,11 @@ def build_messages(
         att = parse_attachments(r["attachments"])
         had_images = bool(att["images"])
         had_documents = bool(att["documents"])
-        # Keep attachments only on the last user turn to limit prompt size.
+        # Images are only useful on the current turn; retain all document text as chat context.
         if i != last_user_idx:
             att["images"] = []
-            att["documents"] = []
-            
+        att["documents"] = []
+
         raw_text = r["content"]
         # Strip <think> blocks from historical assistant replies to save massive amounts of tokens!
         if r["role"] == "assistant":
@@ -220,6 +282,15 @@ def build_messages(
             raw_text = stripped if stripped else "[Thought process omitted]"
             
         content = build_api_content(raw_text, att)
+        if i == last_user_idx and document_context:
+            excerpt = (
+                "\n\n[Relevant excerpts from previously uploaded documents]\n"
+                f"{document_context}"
+            )
+            if isinstance(content, str):
+                content += excerpt
+            else:
+                content.insert(0, {"type": "text", "text": excerpt})
         # Substitute placeholder for empty content (stripped attachment-only turns).
         if isinstance(content, str) and not content.strip():
             content = "[image]" if had_images else "[document]" if had_documents else "[no content]"
@@ -331,7 +402,9 @@ async def llm_stream(
 
     try:
         last_exc = None
-        for attempt in range(2):
+        create_kwargs = dict(extra_create or {})
+        transient_retries = 0
+        while True:
             try:
                 stream = await client.chat.completions.create(
                     model=model,
@@ -339,7 +412,7 @@ async def llm_stream(
                     stream=True,
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    **(extra_create or {}),
+                    **create_kwargs,
                 )
                 async for chunk in stream:
                     if not chunk.choices:
@@ -396,8 +469,21 @@ async def llm_stream(
                 last_exc = None
                 break
             except Exception as exc:
+                fallback = _fallback_create_kwargs(exc, create_kwargs) if not full_content else None
+                if fallback is not None:
+                    logger.warning(
+                        "llm_stream param fallback model=%s (%s -> %s): %s",
+                        model, list(create_kwargs), list(fallback), exc,
+                    )
+                    create_kwargs = fallback
+                    _MODEL_CREATE_KWARGS_CACHE[model] = dict(fallback)
+                    finish_reason, in_think, tag_buf, t_first, t_think_start = None, False, "", None, None
+                    raw_chunks.clear()
+                    think_content.clear()
+                    continue
                 is_rl = _is_rate_limit(exc)
-                if attempt == 0 and not full_content:
+                if transient_retries == 0 and not full_content:
+                    transient_retries += 1
                     logger.warning("llm_stream early-error retry model=%s (rate_limit=%s): %s", model, is_rl, exc)
                     finish_reason, in_think, tag_buf, t_first, t_think_start = None, False, "", None, None
                     raw_chunks.clear()

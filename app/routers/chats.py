@@ -47,16 +47,6 @@ async def get_chat(chat_id: str):
     return await run_db_task(_task)
 
 
-@router.get("/{chat_id}/compacting")
-async def get_chat_compacting_status(chat_id: str):
-    def _task(conn):
-        chat = conn.execute("SELECT compacting FROM chats WHERE id=?", (chat_id,)).fetchone()
-        if not chat:
-            raise HTTPException(404, "Chat not found")
-        return {"compacting": chat["compacting"]}
-    return await run_db_task(_task)
-
-
 @router.patch("/{chat_id}")
 async def update_chat(chat_id: str, body: UpdateChatBody):
     def _task(conn):
@@ -110,22 +100,28 @@ async def duplicate_chat(chat_id: str):
             
         new_chat_id = str(uuid.uuid4())
         ts = now_iso()
-        
+        msgs = conn.execute("SELECT * FROM messages WHERE chat_id=? ORDER BY created_at", (chat_id,)).fetchall()
+        message_ids = {msg["id"]: str(uuid.uuid4()) for msg in msgs}
+
         conn.execute(
             """INSERT INTO chats (
-                id, title, model, model2, starred, created_at, updated_at, 
-                duo_mode, persona, persona2, summary, summary2, summary_msg_id, summary_msg_id2, compacting
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                id, title, model, model2, starred, created_at, updated_at,
+                duo_mode, persona, persona2, thinking_summary, thinking_summary2,
+                history_summary, history_summary2, history_summary_msg_id,
+                history_summary_msg_id2
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 new_chat_id, new_title, chat["model"], chat["model2"], chat["starred"], 
                 ts, ts, chat["duo_mode"], chat["persona"], chat["persona2"], 
-                chat["summary"], chat["summary2"], chat["summary_msg_id"], chat["summary_msg_id2"], 0
+                chat["thinking_summary"], chat["thinking_summary2"],
+                chat["history_summary"], chat["history_summary2"],
+                message_ids.get(chat["history_summary_msg_id"]),
+                message_ids.get(chat["history_summary_msg_id2"]),
             )
         )
         
-        msgs = conn.execute("SELECT * FROM messages WHERE chat_id=? ORDER BY created_at", (chat_id,)).fetchall()
         for msg in msgs:
-            msg_id = str(uuid.uuid4())
+            msg_id = message_ids[msg["id"]]
             conn.execute(
                 """INSERT INTO messages (
                     id, chat_id, role, content, created_at, attachments, model, 

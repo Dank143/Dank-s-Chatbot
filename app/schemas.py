@@ -60,6 +60,8 @@ class SendMessageBody(ApiRequest):
     skip_user_save: bool = False
     duo_side: int = 0
     persona: str | None = None
+    reasoning_effort: str | None = None
+    credit_exhausted_error: str | None = None
 
 
 class SaveAssistantBody(ApiRequest):
@@ -77,6 +79,8 @@ class RegenerateBody(ApiRequest):
     overwrite_message_id: str | None = None
     duo_side: int = 0
     persona: str | None = None
+    reasoning_effort: str | None = None
+    credit_exhausted_error: str | None = None
 
 
 class VerifyKeyBody(ApiRequest):

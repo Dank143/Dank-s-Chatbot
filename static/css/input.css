@@ -35,10 +35,8 @@ textarea#messageInput {
   line-height: 1.6;
   resize: none;
   max-height: 220px;
-  overflow-y: auto;
+  overflow-y: hidden;
   font-family: inherit;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-input) transparent;
 }
 textarea#messageInput::placeholder { color: var(--text-sub); }
 
@@ -255,7 +253,8 @@ textarea#messageInput::placeholder { color: var(--text-sub); }
   border-color: var(--accent-border);
 }
 
-#modelSelectorLabel {
+#modelSelectorLabel,
+#duoModelSelectorLabel {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

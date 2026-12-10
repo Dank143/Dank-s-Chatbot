@@ -2,7 +2,7 @@ import asyncio
 import logging
 
 from app.config import load_config
-from app.llm import race_models, get_client
+from app.llm import race_models, get_client, provider_create_kwargs
 from .cache import get_cached_config
 
 _log = logging.getLogger(__name__)
@@ -28,7 +28,7 @@ async def should_search(query: str, history_context: str = "") -> bool:
     )
     user_content = f"Conversation so far:\n{history_context}\n\nLatest message: {query}\nSearch needed:" if history_context else f"Latest message: {query}\nSearch needed:"
 
-    async def _fetch(client, model) -> bool | None:
+    async def _fetch(client, model, provider: str) -> bool | None:
         try:
             _log.info("Search gate started using model %s", model)
             resp = await client.chat.completions.create(
@@ -37,6 +37,7 @@ async def should_search(query: str, history_context: str = "") -> bool:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
                 ],
+                **provider_create_kwargs(provider, model=model),
             )
             raw_output = (resp.choices[0].message.content or "").strip().upper()
             _log.info("[Background] %s search gate completed: %r", model, raw_output)
@@ -56,14 +57,14 @@ async def should_search(query: str, history_context: str = "") -> bool:
     cfg = await get_cached_config(load_config)
     gate_models = cfg.get("search_gate_model", {})
     nim_model = gate_models.get("nim")
-    ollama_model = gate_models.get("ollama")
+    # ollama_model = gate_models.get("ollama")  # Legacy: Ollama Cloud disabled
     cloudflare_model = gate_models.get("cloudflare")
     
-    nim_task = asyncio.create_task(_fetch(get_client("nim"), nim_model)) if nim_model else None
-    ollama_task = asyncio.create_task(_fetch(get_client("ollama"), ollama_model)) if ollama_model else None
-    cloudflare_task = asyncio.create_task(_fetch(get_client("cloudflare"), cloudflare_model)) if cloudflare_model else None
+    nim_task = asyncio.create_task(_fetch(get_client("nim"), nim_model, "nim")) if nim_model else None
+    # ollama_task = asyncio.create_task(_fetch(get_client("ollama"), ollama_model, "ollama")) if ollama_model else None
+    cloudflare_task = asyncio.create_task(_fetch(get_client("cloudflare"), cloudflare_model, "cloudflare")) if cloudflare_model else None
 
-    tasks = [t for t in (nim_task, ollama_task, cloudflare_task) if t]
+    tasks = [t for t in (nim_task, cloudflare_task) if t]
     
     if not tasks:
         return False

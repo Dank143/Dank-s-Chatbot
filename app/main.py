@@ -41,13 +41,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     cfg = load_config()
     title_models = cfg.get("title_model", {})
     nim_title = title_models.get("nim")
-    ollama_title = title_models.get("ollama")
+    # ollama_title = title_models.get("ollama")  # Legacy: Ollama Cloud disabled
     
     # Warm auxiliary LLMs and local search dependencies concurrently at startup.
     if nim_title:
         asyncio.create_task(_ping_model(nim_title, "nim"))
-    if ollama_title:
-        asyncio.create_task(_ping_model(ollama_title, "ollama"))
+    # if ollama_title:
+    #     asyncio.create_task(_ping_model(ollama_title, "ollama"))
         
     asyncio.create_task(_warmup_search())
     yield

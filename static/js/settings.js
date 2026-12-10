@@ -1,6 +1,52 @@
-import { $, state, setAutoSearchDetect, setAutoScroll, setProvider, PROVIDER_UI_CONFIG } from './state.js';
+import { $, state, USAGE_CREDIT_MAX, ensureUsageCreditsCurrent, setAutoSearchDetect, setAutoScroll, setProvider, PROVIDER_UI_CONFIG } from './state.js';
 import { api } from './api.js';
 import { loadModels } from './models.js?v=1.3';
+
+const USAGE_CREDIT_ROWS = [
+  { key: 'gpt', label: 'GPT', icon: 'openai.png', monochrome: true },
+  { key: 'claude', label: 'Claude', icon: 'claude.png', monochrome: false },
+  { key: 'gemini', label: 'Gemini', icon: 'gemini.png', monochrome: false },
+];
+
+function usageRingColor(remainingPct) {
+  if (remainingPct > 50) return '#3b82f6';
+  if (remainingPct > 10) return '#eab308';
+  return '#ef4444';
+}
+
+export function renderUsageCredits() {
+  ensureUsageCreditsCurrent();
+  const listEl = $('usageCreditList');
+  if (!listEl) return;
+  const r = 7;
+  const circumference = 2 * Math.PI * r;
+  listEl.innerHTML = USAGE_CREDIT_ROWS.map(({ key, label, icon, monochrome }) => {
+    const used = Math.min(USAGE_CREDIT_MAX, Math.max(0, state.usageCredits?.[key] || 0));
+    const remainingPct = Math.max(0, ((USAGE_CREDIT_MAX - used) / USAGE_CREDIT_MAX) * 100);
+    const dashOffset = circumference * (1 - remainingPct / 100);
+    const color = usageRingColor(remainingPct);
+    const pctRounded = Math.round(remainingPct);
+    const iconClass = monochrome ? ' class="usage-credit-icon provider-icon-monochrome"' : ' class="usage-credit-icon"';
+    return `
+      <div class="usage-credit-row">
+        <div class="usage-credit-left">
+          <img${iconClass} src="/icon/${icon}" width="15" height="15" alt="${label}" />
+          <span class="usage-credit-name">${label}</span>
+        </div>
+        <span class="usage-credit-count">${used.toLocaleString()}/${USAGE_CREDIT_MAX.toLocaleString()} (credit)</span>
+        <div class="usage-credit-right" title="${pctRounded}% left">
+          <span class="usage-credit-pct">${pctRounded}% left</span>
+          <svg class="usage-credit-ring" viewBox="0 0 18 18" aria-label="${pctRounded}% left">
+            <circle class="usage-credit-ring-track" cx="9" cy="9" r="${r}" />
+            <circle class="usage-credit-ring-fill" cx="9" cy="9" r="${r}"
+              stroke="${color}"
+              stroke-dasharray="${circumference.toFixed(2)}"
+              stroke-dashoffset="${dashOffset.toFixed(2)}" />
+          </svg>
+        </div>
+      </div>`;
+  }).join('');
+}
 
 // Show/hide the "no API key" warning banner.
 export async function refreshApiKeyWarning() {
@@ -40,10 +86,11 @@ export async function openSettings() {
   delete keyInput.dataset.removeKey;
   $('baseUrlInput').value = '';
   setKeyStatus('Loading…');
+  renderUsageCredits();
   $('settingsBackdrop').style.display = 'flex';
 
   try {
-    if (!state.provider) {
+    if (!state.provider || !PROVIDER_UI_CONFIG[state.provider]) {
       setProvider('nim');
     }
     
@@ -56,6 +103,12 @@ export async function openSettings() {
     keyInput.placeholder = config.keyPlaceholder;
 
     const data = await api(`/settings?provider=${state.provider}`);
+    state.experimental = Boolean(data.experimental);
+    const providersSection = $('settingsProvidersSection');
+    if (providersSection) providersSection.style.display = state.experimental ? 'none' : '';
+    const usageCreditSection = $('usageCreditSection');
+    if (usageCreditSection) usageCreditSection.style.display = state.experimental ? '' : 'none';
+    if (state.experimental) renderUsageCredits();
     $('baseUrlInput').value = data.base_url || '';
     if ($('accountIdInput')) $('accountIdInput').value = data.account_id || '';
     $('accountIdContainer').style.display = config.showAccountId ? '' : 'none';
@@ -103,7 +156,9 @@ export async function saveSettings() {
   const hadKey = !!keyInput.dataset.hadKey;
   const removing = !!keyInput.dataset.removeKey;
 
-  if (!sentinel && !rawKey && !hadKey && !removing) {
+  const providersHidden = $('settingsProvidersSection')?.style.display === 'none';
+
+  if (!providersHidden && !sentinel && !rawKey && !hadKey && !removing) {
     let msg = 'API key cannot be empty.';
     if (state.provider === 'nim') msg = 'Key cannot be empty. Enter a valid NVIDIA NIM key.';
     setKeyStatus(msg, 'warn');

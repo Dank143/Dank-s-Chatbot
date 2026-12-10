@@ -1,4 +1,4 @@
-import { state, $, dropdownList, dropdownBackdrop, modelSearch, modelSelectorLbl, modelSelectorBtn, personaSelectorLbl, personaDropdownList, personaDropdownBackdrop, escHtml, setProvider, updateSendBtn, PROVIDERS, getProviderModels, getModelProvider, providerHasKey } from './state.js';
+import { state, $, dropdownList, dropdownBackdrop, modelSearch, modelSelectorLbl, modelSelectorBtn, personaSelectorLbl, personaDropdownList, personaDropdownBackdrop, escHtml, setProvider, setReasoningEffort, updateSendBtn, PROVIDERS, getProviderModels, getModelProvider, providerHasKey } from './state.js';
 import { api } from './api.js';
 
 const PROVIDER_NAMES = {
@@ -13,6 +13,7 @@ const ICON_PROVIDER_NAMES = {
   nvidia: 'NVIDIA', openai: 'OpenAI', qwen: 'Qwen', stepfun: 'StepFun AI',
   zai: 'Z.ai', essentialai: 'Essential AI', bytedance: 'ByteDance', microsoft: 'Microsoft',
 };
+const MONOCHROME_ICONS = new Set(['openai.png', 'ollama.png', 'groq.png', 'zai.png', 'reflection.png', 'moonshot.png',]);
 
 // Resolve a model object from any of the provider lists by its id.
 export function findModelById(id) {
@@ -52,8 +53,9 @@ function badgeLabel(model, fallbackId) {
 
 // Icon <img> with text fallback, or the bare label.
 function badgeInner(icon, label, imgPx) {
+  const iconClass = MONOCHROME_ICONS.has(icon) ? ' class="provider-icon-monochrome"' : '';
   return icon
-    ? `<img src="/icon/${icon}" width="${imgPx}" height="${imgPx}" alt="${label}" style="object-fit:contain;display:block" onerror="this.outerHTML='${label}'">`
+    ? `<img${iconClass} src="/icon/${icon}" width="${imgPx}" height="${imgPx}" alt="${label}" style="object-fit:contain;display:block" onerror="this.outerHTML='${label}'">`
     : label;
 }
 
@@ -81,11 +83,22 @@ export function badgeHtml(modelId, size) {
   return `<span class="provider-badge" style="background:${bg};color:${textColor};width:${size}px;height:${size}px;font-size:${fs}px">${inner}</span>`;
 }
 
+const EFFORT_LEVELS = ['low', 'medium', 'high'];
+const EFFORT_LABELS = { low: 'Min', medium: 'Mid', high: 'Max' };
+const EFFORT_MULTIPLIER_TAGS = { low: '(x1.0)', medium: '(x1.5)', high: '(x2.0)' };
+
+function formatEffortLabel(effort) {
+  const base = EFFORT_LABELS[effort] || EFFORT_LABELS.low;
+  if (!state.experimental) return base;
+  const mult = EFFORT_MULTIPLIER_TAGS[effort] || EFFORT_MULTIPLIER_TAGS.low;
+  return `${base} ${mult}`;
+}
+
 export function updateModelLabel() {
   const hasNim = state.hasKeyNim;
-  const hasOllama = state.hasKeyOllama;
+  // const hasOllama = state.hasKeyOllama;  // Legacy: Ollama Cloud disabled
   const hasCloudflare = state.hasKeyCloudflare;
-  const noKeys = !hasNim && !hasOllama && !hasCloudflare;
+  const noKeys = !hasNim && !hasCloudflare;
 
   modelSelectorBtn.disabled = noKeys;
 
@@ -246,58 +259,102 @@ export function openDropdown() {
   }
 
   updateProviderSelect(effectiveProvider);
+  updateReasoningEffortSelect(state._pickingSlot === 'right' ? state.reasoningEffort2 : state.reasoningEffort);
   renderDropdownList(getProviderModels(effectiveProvider));
 }
 
+export function updateReasoningEffortSelect(effort) {
+  const normalized = EFFORT_LEVELS.includes(effort) ? effort : 'low';
+  const slider = document.getElementById('reasoningEffortSlider');
+  const label = document.getElementById('reasoningEffortLabel');
+  if (slider) {
+    slider.dataset.active = normalized;
+    slider.setAttribute('aria-valuenow', String(EFFORT_LEVELS.indexOf(normalized)));
+    slider.setAttribute('aria-valuetext', formatEffortLabel(normalized));
+  }
+  if (label) label.textContent = formatEffortLabel(normalized);
+  updateModelLabel();
+  if (state.duoMode) updateDuoModelLabel();
+}
+
 export function updateProviderSelect(prov) {
-  const labelMap = { nim: 'NVIDIA NIM', ollama: 'Ollama Cloud', cloudflare: 'Cloudflare AI' };
-  document.getElementById('providerSelectLabel').textContent = labelMap[prov] || 'Select Provider';
+  const pill = document.getElementById('providerTogglePill');
+  if (pill) pill.dataset.active = prov || '';
   document.querySelectorAll('.provider-opt').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.provider === prov);
+    const isActive = btn.dataset.provider === prov;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', String(isActive));
     btn.disabled = !providerHasKey(btn.dataset.provider);
   });
-  document.getElementById('providerSelectMenu').style.display = 'none';
 }
 
 export function closeDropdown() {
   dropdownBackdrop.style.display = 'none';
   document.getElementById('modelDropdown').style.display = 'none';
-  document.getElementById('providerSelectMenu').style.display = 'none';
   state._pickingSlot = 'left';
 }
 
-// Attach event listeners for custom provider dropdown
-document.getElementById('providerSelectBtn').addEventListener('click', (e) => {
-  e.stopPropagation();
-  const menu = document.getElementById('providerSelectMenu');
-  if (menu.style.display !== 'none') {
-    menu.style.display = 'none';
-    return;
-  }
-
-  menu.classList.remove('opens-down');
-  menu.style.display = 'flex';
-  const buttonRect = e.currentTarget.getBoundingClientRect();
-  const menuHeight = menu.getBoundingClientRect().height;
-  if (buttonRect.top < menuHeight + 4) menu.classList.add('opens-down');
-});
-
+// Attach event listeners for the inline provider pill toggle
 document.querySelectorAll('.provider-opt').forEach(btn => {
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
-    const newProv = e.target.dataset.provider;
-    if (!newProv || e.target.disabled) return;
+    const newProv = btn.dataset.provider;
+    if (!newProv || btn.disabled) return;
     
     if (state._pickingSlot === 'right') {
       updateProviderSelect(newProv);
       renderDropdownList(getProviderModels(newProv));
     } else {
-      setProvider(newProv);
+      if (newProv !== state.provider) setProvider(newProv);
       updateProviderSelect(newProv);
       renderDropdownList(getProviderModels(newProv));
     }
   });
 });
+
+const effortSlider = document.getElementById('reasoningEffortSlider');
+if (effortSlider) {
+  const applyEffort = (effort) => {
+    const slot = state._pickingSlot === 'right' ? 'right' : 'left';
+    setReasoningEffort(effort, slot);
+    updateReasoningEffortSelect(effort);
+  };
+
+  const applyEffortFromPointer = (clientX) => {
+    const rect = effortSlider.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const idx = Math.min(2, Math.round(ratio * 2));
+    applyEffort(EFFORT_LEVELS[idx]);
+  };
+
+  let draggingEffort = false;
+  effortSlider.addEventListener('click', (e) => e.stopPropagation());
+  effortSlider.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    draggingEffort = true;
+    effortSlider.setPointerCapture(e.pointerId);
+    applyEffortFromPointer(e.clientX);
+  });
+  effortSlider.addEventListener('pointermove', (e) => {
+    if (!draggingEffort) return;
+    applyEffortFromPointer(e.clientX);
+  });
+  const stopEffortDrag = () => { draggingEffort = false; };
+  effortSlider.addEventListener('pointerup', stopEffortDrag);
+  effortSlider.addEventListener('pointercancel', stopEffortDrag);
+  effortSlider.addEventListener('keydown', (e) => {
+    const activeEffort = state._pickingSlot === 'right' ? state.reasoningEffort2 : state.reasoningEffort;
+    const cur = EFFORT_LEVELS.indexOf(activeEffort);
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      applyEffort(EFFORT_LEVELS[Math.min(2, cur + 1)]);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      applyEffort(EFFORT_LEVELS[Math.max(0, cur - 1)]);
+    }
+  });
+}
 
 
 const emojiMap = {
@@ -434,34 +491,45 @@ export function closePersonaDropdown() {
 }
 
 export async function loadModels() {
-  const [nimData, ollamaData, cfData, settingsNim, settingsOllama, settingsCf] = await Promise.all([
+  const [nimData, cfData, settingsNim, settingsCf] = await Promise.all([
     api('/models?provider=nim').catch(() => ({ models: [], default: null })),
-    api('/models?provider=ollama').catch(() => ({ models: [], default: null })),
+    // api('/models?provider=ollama').catch(() => ({ models: [], default: null })),  // Legacy: Ollama Cloud disabled
     api('/models?provider=cloudflare').catch(() => ({ models: [], default: null })),
     api('/settings?provider=nim').catch(() => ({ has_key: false })),
-    api('/settings?provider=ollama').catch(() => ({ has_key: false })),
+    // api('/settings?provider=ollama').catch(() => ({ has_key: false })),  // Legacy: Ollama Cloud disabled
     api('/settings?provider=cloudflare').catch(() => ({ has_key: false }))
   ]);
 
   state.modelsNim = nimData.models || [];
   state.defaultModelNim = nimData.default || nimData.models[0]?.id;
 
-  state.modelsOllama = ollamaData.models || [];
-  state.defaultModelOllama = ollamaData.default || ollamaData.models[0]?.id;
+  // Legacy: Ollama Cloud disabled
+  // state.modelsOllama = ollamaData.models || [];
+  // state.defaultModelOllama = ollamaData.default || ollamaData.models[0]?.id;
 
   state.modelsCloudflare = cfData.models || [];
   state.defaultModelCloudflare = cfData.default || cfData.models[0]?.id;
 
   state.hasKeyNim = settingsNim.has_key;
-  state.hasKeyOllama = settingsOllama.has_key;
+  // state.hasKeyOllama = settingsOllama.has_key;  // Legacy: Ollama Cloud disabled
   state.hasKeyCloudflare = settingsCf.has_key;
 
+  const experimental = Boolean(settingsNim.experimental ?? settingsCf.experimental ?? false);
+  state.experimental = experimental;
+  document.getElementById('modelDropdown')?.classList.toggle('no-provider-pill', experimental);
+  const settingsProvidersSection = document.getElementById('settingsProvidersSection');
+  if (settingsProvidersSection) settingsProvidersSection.style.display = experimental ? 'none' : '';
+  const usageCreditSection = document.getElementById('usageCreditSection');
+  if (usageCreditSection) usageCreditSection.style.display = experimental ? '' : 'none';
+  const tipsWrap = document.querySelector('.tips-wrap');
+  if (tipsWrap) tipsWrap.style.display = experimental ? 'none' : '';
+
   const hasNim = state.hasKeyNim;
-  const hasOllama = state.hasKeyOllama;
+  // const hasOllama = state.hasKeyOllama;  // Legacy: Ollama Cloud disabled
   const hasCloudflare = state.hasKeyCloudflare;
 
   let initialProvider = state.provider;
-  if (!hasNim && !hasOllama && !hasCloudflare) {
+  if (!hasNim && !hasCloudflare) {
     initialProvider = null;
   } else if (!providerHasKey(initialProvider)) {
     initialProvider = PROVIDERS.find(providerHasKey);

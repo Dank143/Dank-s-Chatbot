@@ -1,4 +1,5 @@
-import { state, escHtml, scrollToBottom, chatTitleDisplay } from './state.js';
+import { state, escHtml, scrollToBottom, chatTitleDisplay, getUsageFamily, isOutOfCredit, recordUsageCredit } from './state.js';
+import { findModelById } from './models.js?v=1.3';
 import { renderMarkdown, setHighlight } from './markdown.js';
 import { finalizeStreamingMessage, showMessageError, showTruncationNotice, showStoppedNotice, searchIndicatorHtml, thinkingIndicator } from './messages.js';
 
@@ -49,6 +50,39 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
   let thinkStartTime = null;
   let t0 = performance.now();
   let ttfsMs = null;
+  let creditRecorded = false;
+  const modelLabel = findModelById(body.model)?.name || body.model;
+  if (isOutOfCredit(modelLabel)) {
+    const familyLabel = { gpt: 'GPT', claude: 'Claude', gemini: 'Gemini' }[getUsageFamily(modelLabel)] || 'This model';
+    body = {
+      ...body,
+      credit_exhausted_error: `${familyLabel} usage credit exhausted (100,000/100,000). Quota resets daily at 00:00 UTC. Please select a different provider.`,
+    };
+  }
+  const recordCreditOnce = () => {
+    if (creditRecorded) return;
+    const totalChars = raw.length + thinkRaw.length;
+    if (totalChars <= 0) return;
+    creditRecorded = true;
+    const docs = Array.isArray(body.documents) ? body.documents : [];
+    let extractedDocChars = 0;
+    let unextractedFileCount = 0;
+    for (const doc of docs) {
+      const len = doc?.text?.length || 0;
+      if (len > 0) extractedDocChars += len;
+      else unextractedFileCount += 1;
+    }
+    const fallbackUserChars = body.content === undefined
+      ? (document.querySelector('.message-wrapper.user:last-of-type .bubble')?.textContent?.length || 0)
+      : (body.content || '').length;
+    const inputChars = fallbackUserChars + extractedDocChars;
+    const imageCount = Array.isArray(body.images) ? body.images.length : 0;
+    recordUsageCredit(modelLabel, totalChars, body.reasoning_effort, {
+      inputChars,
+      imageCount,
+      unextractedFileCount,
+    });
+  };
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -206,6 +240,7 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
         } else if (evt.type === 'done') {
           if (evt.asst_msg_id) assistantWrapper.dataset.msgId = evt.asst_msg_id;
           streamFinished = true;
+          recordCreditOnce();
           setHighlight(true);
           const finalTtfs = evt.ttfs_ms !== undefined ? evt.ttfs_ms : ttfsMs;
           const finalTotal = evt.total_ms !== undefined ? evt.total_ms : (performance.now() - t0);
@@ -243,11 +278,13 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
           }
         }
         finalizeStreamingMessage(assistantWrapper, ttfsMs, performance.now() - t0);
+        recordCreditOnce();
         showStoppedNotice(assistantWrapper);
       } else if (!rawSoFar.trim()) {
         showMessageError(assistantWrapper, 'Model returned an empty response. Try again or switch models.', ttfsMs, performance.now() - t0);
       } else {
         finalizeStreamingMessage(assistantWrapper, ttfsMs, performance.now() - t0);
+        recordCreditOnce();
       }
     }
 
@@ -257,6 +294,7 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
       if (!finalized) {
         setHighlight(true);
         finalizeStreamingMessage(assistantWrapper, ttfsMs, performance.now() - t0);
+        recordCreditOnce();
         showStoppedNotice(assistantWrapper);
       }
     } else {

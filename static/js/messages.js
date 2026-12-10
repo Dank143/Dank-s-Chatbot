@@ -156,6 +156,7 @@ export async function streamNewMessage(content, images = [], documents = []) {
     ai_search_gate: state.aiSearchGate,
     client_time: clientTime(),
     persona: state.selectedPersona,
+    reasoning_effort: state.reasoningEffort,
   };
   const endpoint = `/api/chats/${state.activeChatId}/messages`;
 
@@ -187,12 +188,13 @@ export async function streamNewMessage(content, images = [], documents = []) {
   );
 
   await Promise.allSettled([
-    streamAssistant(endpoint, { ...body, model: state.selectedModel, duo_side: 0 }, userWrapper, left),
+    streamAssistant(endpoint, { ...body, model: state.selectedModel, duo_side: 0, reasoning_effort: state.reasoningEffort }, userWrapper, left),
     streamAssistant(endpoint, {
       ...body,
       model: state.selectedModel2,
       skip_user_save: true,
       duo_side: 1,
+      reasoning_effort: state.reasoningEffort2,
     }, null, right),
   ]);
   injectRetryDuoButton(row);
@@ -217,9 +219,10 @@ export function showTruncationNotice(wrapper) {
   const notice = document.createElement('div');
   notice.className = 'truncation-notice';
   notice.innerHTML = `
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-      <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="m10.3 3.86-8.5 14.15A2 2 0 0 0 3.52 21h16.96a2 2 0 0 0 1.72-2.99L13.7 3.86a2 2 0 0 0-3.4 0Z"/>
+      <path d="M12 9v4"/>
+      <path d="M12 17h.01"/>
     </svg>
     Response cut off — token limit reached. Ask it to continue.`;
   wrapper.appendChild(notice);
@@ -490,6 +493,7 @@ export async function retryMessage(btn) {
   beginStreaming();
   resetForStreaming(wrapper);
   
+  const duoSide = parseInt(wrapper.dataset.duoSide || 0);
   // Notice we use overwrite_message_id instead of deleting the message entirely
   await streamAssistant(
     `/api/chats/${state.activeChatId}/regenerate`,
@@ -499,8 +503,9 @@ export async function retryMessage(btn) {
       ai_search_gate: state.aiSearchGate,
       client_time: clientTime(),
       overwrite_message_id: msgId,
-      duo_side: parseInt(wrapper.dataset.duoSide || 0),
-      persona: state.selectedPersona
+      duo_side: duoSide,
+      persona: state.selectedPersona,
+      reasoning_effort: duoSide === 1 ? state.reasoningEffort2 : state.reasoningEffort,
     },
     null, wrapper
   );
@@ -544,6 +549,7 @@ export async function retryDuoMessage(btnOrRow) {
 
   const promises = wrappers.map(wrapper => {
     const msgId = wrapper.dataset.msgId || validMsgId;
+    const duoSide = parseInt(wrapper.dataset.duoSide || 0);
     resetForStreaming(wrapper);
 
     return streamAssistant(
@@ -554,8 +560,9 @@ export async function retryDuoMessage(btnOrRow) {
         ai_search_gate: state.aiSearchGate,
         client_time: cTime,
         overwrite_message_id: msgId,
-        duo_side: parseInt(wrapper.dataset.duoSide || 0),
-        persona: state.selectedPersona
+        duo_side: duoSide,
+        persona: state.selectedPersona,
+        reasoning_effort: duoSide === 1 ? state.reasoningEffort2 : state.reasoningEffort,
       },
       null, wrapper
     );

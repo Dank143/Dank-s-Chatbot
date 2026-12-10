@@ -1,12 +1,49 @@
+export const USAGE_CREDIT_MAX = 100000;
+
+function utcDateKey() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function loadUsageCredits() {
+  const todayUtc = utcDateKey();
+  try {
+    const parsed = JSON.parse(localStorage.getItem('usageCredits') || '{}');
+    const credits = {
+      gpt: Math.min(USAGE_CREDIT_MAX, Math.max(0, Number(parsed.gpt) || 0)),
+      claude: Math.min(USAGE_CREDIT_MAX, Math.max(0, Number(parsed.claude) || 0)),
+      gemini: Math.min(USAGE_CREDIT_MAX, Math.max(0, Number(parsed.gemini) || 0)),
+    };
+    if (!localStorage.getItem('usageCreditsSeededV5')) {
+      credits.gemini = 0;
+      localStorage.setItem('usageCredits', JSON.stringify(credits));
+      localStorage.setItem('usageCreditsSeededV5', '1');
+      localStorage.setItem('usageCreditsResetDate', todayUtc);
+      return credits;
+    }
+    const lastDate = localStorage.getItem('usageCreditsResetDate');
+    if (!lastDate) {
+      localStorage.setItem('usageCreditsResetDate', todayUtc);
+    } else if (lastDate !== todayUtc) {
+      const reset = { gpt: 0, claude: 0, gemini: 0 };
+      localStorage.setItem('usageCredits', JSON.stringify(reset));
+      localStorage.setItem('usageCreditsResetDate', todayUtc);
+      return reset;
+    }
+    return credits;
+  } catch {
+    return { gpt: 0, claude: 0, gemini: 0 };
+  }
+}
+
 export const state = {
   chats: [],
   activeChatId: null,
   provider: localStorage.getItem('provider') || null,
   modelsNim: [],
-  modelsOllama: [],
+  // modelsOllama: [],  // Legacy: Ollama Cloud disabled
   modelsCloudflare: [],
   defaultModelNim: null,
-  defaultModelOllama: null,
+  // defaultModelOllama: null,  // Legacy: Ollama Cloud disabled
   defaultModelCloudflare: null,
   models: [],
   selectedModel: null,
@@ -19,6 +56,12 @@ export const state = {
   pendingFiles: [],
   webSearch: false,
   aiSearchGate: localStorage.getItem('aiSearchGate') !== '0',
+  reasoningEffort: ['low', 'medium', 'high'].includes(localStorage.getItem('reasoningEffort'))
+    ? localStorage.getItem('reasoningEffort')
+    : 'low',
+  reasoningEffort2: ['low', 'medium', 'high'].includes(localStorage.getItem('reasoningEffort2'))
+    ? localStorage.getItem('reasoningEffort2')
+    : 'low',
   debugMode: false,
   personas: [],
   defaultPersona: 'default',
@@ -38,9 +81,85 @@ export const state = {
   autoSearchDetect: localStorage.getItem('autoSearchDetect') !== '0',
   autoScroll: localStorage.getItem('autoScroll') !== '0',
   hasKeyNim: false,
-  hasKeyOllama: false,
+  // hasKeyOllama: false,  // Legacy: Ollama Cloud disabled
   hasKeyCloudflare: false,
+  experimental: false,
+  usageCredits: loadUsageCredits(),
 };
+
+export function getUsageFamily(modelNameOrId = '') {
+  const s = String(modelNameOrId).toLowerCase();
+  if (s.includes('gpt')) return 'gpt';
+  if (s.includes('claude')) return 'claude';
+  if (s.includes('gemini')) return 'gemini';
+  return null;
+}
+
+export function ensureUsageCreditsCurrent() {
+  const todayUtc = utcDateKey();
+  const lastDate = localStorage.getItem('usageCreditsResetDate');
+  if (lastDate && lastDate !== todayUtc) {
+    state.usageCredits = { gpt: 0, claude: 0, gemini: 0 };
+    localStorage.setItem('usageCredits', JSON.stringify(state.usageCredits));
+    localStorage.setItem('usageCreditsResetDate', todayUtc);
+  } else if (!lastDate) {
+    localStorage.setItem('usageCreditsResetDate', todayUtc);
+  }
+  return state.usageCredits;
+}
+
+export function isOutOfCredit(modelNameOrId) {
+  if (!state.experimental) return false;
+  ensureUsageCreditsCurrent();
+  const family = getUsageFamily(modelNameOrId);
+  if (!family) return false;
+  return (state.usageCredits[family] || 0) >= USAGE_CREDIT_MAX;
+}
+
+const EFFORT_MULTIPLIERS = { low: 1.0, medium: 1.5, high: 2.0 };
+
+export function recordUsageCredit(
+  modelNameOrId,
+  outputChars,
+  reasoningEffort = 'low',
+  { inputChars = 0, imageCount = 0, unextractedFileCount = 0 } = {},
+) {
+  if (!state.experimental) return 0;
+  ensureUsageCreditsCurrent();
+  const family = getUsageFamily(modelNameOrId);
+  if (!family || (outputChars <= 0 && inputChars <= 0 && imageCount <= 0 && unextractedFileCount <= 0)) return 0;
+  const mult = EFFORT_MULTIPLIERS[reasoningEffort] ?? 1.0;
+  const totalTextChars = Math.max(0, outputChars) + Math.max(0, inputChars);
+  const textCredits = Math.round((totalTextChars / 4) * mult);
+  const mediaCredits = (Math.max(0, imageCount) + Math.max(0, unextractedFileCount)) * 1000;
+  const cost = Math.max(Math.round(10 * mult), textCredits + mediaCredits);
+  state.usageCredits[family] = Math.min(USAGE_CREDIT_MAX, (state.usageCredits[family] || 0) + cost);
+  localStorage.setItem('usageCredits', JSON.stringify(state.usageCredits));
+  return cost;
+}
+
+export function applyUsageCreditCheat(rawText) {
+  if (!state.experimental) return null;
+  const trimmed = (rawText || '').trim();
+  const match = trimmed.match(/^\/(reset|[+-]\d+)\s+([a-z]+)$/i);
+  if (!match) return null;
+  const op = match[1].toLowerCase();
+  const targetArg = match[2].toLowerCase();
+  const family = targetArg === 'all' ? 'all' : getUsageFamily(targetArg);
+  if (!family) return null;
+
+  ensureUsageCreditsCurrent();
+  const targets = family === 'all' ? ['gpt', 'claude', 'gemini'] : [family];
+  const delta = op === 'reset' ? null : parseInt(op, 10);
+  for (const key of targets) {
+    state.usageCredits[key] = delta === null
+      ? 0
+      : Math.min(USAGE_CREDIT_MAX, Math.max(0, (state.usageCredits[key] || 0) + delta));
+  }
+  localStorage.setItem('usageCredits', JSON.stringify(state.usageCredits));
+  const summary = targets.map(k => `${k.toUpperCase()} ${state.usageCredits[k].toLocaleString()}`).join(', ');
+  return `Credits updated: ${summary}`;
+}
 
 export const PROVIDER_UI_CONFIG = {
   nim: {
@@ -51,14 +170,15 @@ export const PROVIDER_UI_CONFIG = {
     showBaseUrl: true,
     baseUrlHint: 'Change this to use a different OpenAI-compatible provider.'
   },
-  ollama: {
-    name: 'Ollama Cloud',
-    keyPlaceholder: 'Enter API key...',
-    defaultBaseUrl: 'https://api.ollama.com/v1',
-    showAccountId: false,
-    showBaseUrl: true,
-    baseUrlHint: 'Update if the Ollama Cloud endpoint is different'
-  },
+  // Legacy: Ollama Cloud disabled (no longer free)
+  // ollama: {
+  //   name: 'Ollama Cloud',
+  //   keyPlaceholder: 'Enter API key...',
+  //   defaultBaseUrl: 'https://api.ollama.com/v1',
+  //   showAccountId: false,
+  //   showBaseUrl: true,
+  //   baseUrlHint: 'Update if the Ollama Cloud endpoint is different'
+  // },
   cloudflare: {
     name: 'Cloudflare Worker AI',
     keyPlaceholder: 'Enter API key...',
@@ -72,7 +192,7 @@ export const PROVIDER_UI_CONFIG = {
 export const PROVIDERS = Object.keys(PROVIDER_UI_CONFIG);
 const PROVIDER_STATE_KEYS = {
   nim: ['modelsNim', 'defaultModelNim', 'hasKeyNim'],
-  ollama: ['modelsOllama', 'defaultModelOllama', 'hasKeyOllama'],
+  // ollama: ['modelsOllama', 'defaultModelOllama', 'hasKeyOllama'],  // Legacy: Ollama Cloud disabled
   cloudflare: ['modelsCloudflare', 'defaultModelCloudflare', 'hasKeyCloudflare'],
 };
 
@@ -150,8 +270,10 @@ export function autoResize() {
   const scrollY = window.scrollY;
 
   messageInput.style.height = 'auto';
-  const newHeight = Math.min(messageInput.scrollHeight, 220);
+  const scrollHeight = messageInput.scrollHeight;
+  const newHeight = Math.min(scrollHeight, 220);
   messageInput.style.height = newHeight + 'px';
+  messageInput.style.overflowY = scrollHeight > 220 ? 'auto' : 'hidden';
 
   if (isScrolledToBottom) {
     messageInput.scrollTop = messageInput.scrollHeight;
@@ -168,7 +290,7 @@ export function updateSendBtn() {
     sendBtn.disabled = false;
     return;
   }
-  const noKeys = !state.hasKeyNim && !state.hasKeyOllama && !state.hasKeyCloudflare;
+  const noKeys = !state.hasKeyNim && !state.hasKeyCloudflare;
   sendBtn.disabled = noKeys || (!messageInput.value.trim() && state.pendingFiles.length === 0);
 }
 
@@ -195,6 +317,17 @@ export function setAiSearchGate(on) {
   if (!btn) return;
   btn.classList.toggle('active', on);
   btn.title = on ? 'AI Search Gate: ON' : 'AI Search Gate: OFF';
+}
+
+export function setReasoningEffort(effort, slot = 'left') {
+  if (!['low', 'medium', 'high'].includes(effort)) return;
+  if (slot === 'right') {
+    state.reasoningEffort2 = effort;
+    localStorage.setItem('reasoningEffort2', effort);
+  } else {
+    state.reasoningEffort = effort;
+    localStorage.setItem('reasoningEffort', effort);
+  }
 }
 
 export function setAutoSearchDetect(on) {

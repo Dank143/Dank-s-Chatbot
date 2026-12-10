@@ -2,101 +2,137 @@ api_nim:
   base_url: https://integrate.api.nvidia.com/v1
   key: ""
 
-api_ollama:
-  base_url: https://ollama.com/v1
-  key: ""
-
 api_cloudflare:
   base_url: https://api.cloudflare.com/client/v4/accounts/bbfd16b81a96771b6822c4df3f71cfaa/ai/v1
   key: ""
 
 defaults:
-  max_tokens: 10000
-  max_history_messages: 25
+  max_tokens: 12000
+  context_window_tokens: 24000
+  context_safety_tokens: 1000
+  recent_history_messages: 40
+  document_chunk_chars: 2500
+  document_chunk_overlap_chars: 250
+  document_retrieval_tokens: 2500
   max_search_urls: 5
   temperature: 0.5
+  experimental: true
   system_prompt: ""
 
 default_model:
-  nim: openai/gpt-oss-20b
-  ollama: gpt-oss:20b-cloud
-  cloudflare: "@cf/openai/gpt-oss-20b"
+  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
+  cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
 
 title_model:
-  nim: meta/llama-3.2-11b-vision-instruct
-  ollama: gemma4:31b-cloud
+  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
   cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
 
 rewrite_model:
-  nim: meta/llama-3.2-11b-vision-instruct
-  ollama: gemma4:31b-cloud
+  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
   cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
 
 search_gate_model:
-  nim: meta/llama-3.2-11b-vision-instruct
-  ollama: gemma4:31b-cloud
+  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
   cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
 
 compact_model:
-  nim: meta/llama-3.2-11b-vision-instruct
-  ollama: gemma4:31b-cloud
+  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
   cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
 
 embed_model_fastembed: BAAI/bge-base-en-v1.5
 
 # There are other models, yet they suffer with major inconsistancies. If you don't mind gambling on their speed, include them here.
-models_nim: 
-  # Google
-  - { id: google/diffusiongemma-26b-a4b-it,               name: "Diffusion Gemma 26B*",       icon: "google-color.png",     stats: {consistency: 8, accuracy: 6, latency: 10, mastery: 6} }
+models_nim:
+  # # Minimax AI
+  # - { id: minimaxai/minimax-m3.1-flash,                   name: "Minimax M3.1 Flash",         icon: "minimax-color.png" }
 
-  # Meta
-  - { id: meta/muse-glimmer-30b,                          name: "Muse Glimmer 30B",           icon: "meta-color.png",       stats: {consistency: 8, accuracy: 8, latency: 8, mastery: 8} }
-  - { id: meta/llama-3.2-11b-vision-instruct,             name: "Llama 3.2 11B Vision*",      icon: "meta-color.png",       stats: {consistency: 4, accuracy: 3, latency: 7, mastery: 4}  }
+  # # Moonshot  
+  # - { id: moonshotai/kimi-k3.1-pro,                       name: "Kimi K3.1 Pro",              icon: "moonshot.png" }
 
-  # NVIDIA
-  - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Nemotron 3 Ultra",           icon: "nvidia-color.png",     stats: {consistency: 7, accuracy: 8, latency: 7, mastery: 8}  }
-  - { id: nvidia/nemotron-3-super-120b-a12b,              name: "Nemotron 3 Super",           icon: "nvidia-color.png",     stats: {consistency: 6, accuracy: 7, latency: 6, mastery: 7}  }
-  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Nemotron 3 Nano*",           icon: "nvidia-color.png",     stats: {consistency: 9, accuracy: 6, latency: 9, mastery: 6}  }
+  # # NVIDIA
+  # - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Nemotron 3.5 Super",         icon: "nvidia-color.png" }
+  # - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Nemotron 3.5 Bolt",          icon: "nvidia-color.png" }
+  # - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "Nemotron 3.5 Lightning",     icon: "nvidia-color.png" }
+  # - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Nemotron 3 Ultra",           icon: "nvidia-color.png" }
+  # - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Nemotron 3 Nano*",           icon: "nvidia-color.png" }
 
-  # OpenAI
-  - { id: openai/gpt-oss-20b,                             name: "GPT OSS 20B",                icon: "openai.png",           stats: {consistency: 8, accuracy: 8, latency: 10, mastery: 7} }
+  # # Poolside
+  # - { id: poolside/laguna-xs-2.1,                         name: "Laguna XS 2.1",              icon: "poolside-color.png" }
 
-models_ollama:
-  # Google
-  - { id: gemma4:cloud,                   name: "Gemma 4 Plus*",             icon: "google-color.png",      stats: {consistency: 8, accuracy: 8, latency: 8, mastery: 8} }
-  - { id: gemma4:31b-cloud,               name: "Gemma 4 31B*",              icon: "google-color.png",      stats: {consistency: 8, accuracy: 8, latency: 8, mastery: 7} }
+  # # StepFun AI
+  # - { id: stepfun-ai/step-5-preview,                      name: "StepFun 5 Preview",          icon: "stepfun-color.png" }
 
-  # NVIDIA
-  - { id: nemotron-3-ultra:cloud,         name: "Nemotron 3 Ultra",          icon: "nvidia-color.png",      stats: {consistency: 7, accuracy: 8, latency: 7, mastery: 8} }
-  - { id: nemotron-3-super:cloud,         name: "Nemotron 3 Super",          icon: "nvidia-color.png",      stats: {consistency: 6, accuracy: 7, latency: 6, mastery: 7} }
-  - { id: nemotron-3-nano:30b-cloud,      name: "Nemotron 3 Nano",           icon: "nvidia-color.png",      stats: {consistency: 9, accuracy: 6, latency: 9, mastery: 6} }
+  # # Thinking Machines
+  # - { id: thinkingmachines/inkling-2-mini,                name: "Inkling 2 Mini*" }
+  # - { id: thinkingmachines/inkling-2-small,               name: "Inkling 2 Small*" }
 
-  # OpenAI
-  - { id: gpt-oss:120b-cloud,             name: "GPT OSS 120B",              icon: "openai.png",            stats: {consistency: 8, accuracy: 8, latency: 10, mastery: 7} }
-  - { id: gpt-oss:20b-cloud,              name: "GPT OSS 20B",               icon: "openai.png",            stats: {consistency: 7, accuracy: 6, latency: 9, mastery: 5} }
+  # # Zhipu AI
+  # - { id: z-ai/glm-5.3-flash,                             name: "GLM 5.3 Flash",              icon: "zai.png" }
+
+  # Experimental
+  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "GPT 6 Astra",                icon: "openai.png" }
+  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "GPT 6 Terra",                icon: "openai.png" }
+  - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Claude Opus 5",              icon: "claude.png" }
+  - { id: poolside/laguna-xs-2.1,                         name: "Claude Sonnet 5",            icon: "claude.png" }  
+  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Gemini 4 Carbon",            icon: "gemini.png" }
+  - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Gemini 4 Hydrogen",          icon: "gemini.png" }
 
 
 models_cloudflare:
-  # DeepSeek
-  - { id: "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", name: "DeepSeek R1 Qwen 32B",  icon: "deepseek-color.png",  stats: {consistency: 8, accuracy: 9, latency: 8, mastery: 8} }
-
   # Google
-  - { id: "@cf/google/gemma-4-26b-a4b-it",                name: "Gemma 4 26B*",          icon: "google-color.png",    stats: {consistency: 8, accuracy: 8, latency: 8, mastery: 8} }
-  - { id: "@cf/aisingapore/gemma-sea-lion-v4-27b-it",     name: "Gemma Sea Lion 27B",    icon: "google-color.png",    stats: {consistency: 7, accuracy: 7, latency: 8, mastery: 7} }
+  - { id: "@cf/google/gemma-4-26b-a4b-it",                name: "Gemma 4 26B*",          icon: "google-color.png" }
+  - { id: "@cf/aisingapore/gemma-sea-lion-v4-27b-it",     name: "Gemma Sea Lion 27B",    icon: "google-color.png" }
 
   # Meta
-  - { id: "@cf/meta/llama-4-scout-17b-16e-instruct",      name: "Llama 4 Scout 17B*",    icon: "meta-color.png",      stats: {consistency: 8, accuracy: 8, latency: 9, mastery: 7} }
-  - { id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",     name: "Llama 3.3 70B",         icon: "meta-color.png",      stats: {consistency: 9, accuracy: 9, latency: 8, mastery: 9} }
-
-  # NVIDIA
-  - { id: "@cf/nvidia/nemotron-3-120b-a12b",              name: "Nemotron 3 120B",       icon: "nvidia-color.png",    stats: {consistency: 8, accuracy: 8, latency: 8, mastery: 8} }
+  - { id: "@cf/meta/llama-4-scout-17b-16e-instruct",      name: "Llama 4 Scout 17B*",    icon: "meta-color.png" }
+  - { id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",     name: "Llama 3.3 70B",         icon: "meta-color.png" }
 
   # OpenAI
-  - { id: "@cf/openai/gpt-oss-120b",                      name: "GPT OSS 120B",          icon: "openai.png",          stats: {consistency: 9, accuracy: 9, latency: 7, mastery: 9} }
-  - { id: "@cf/openai/gpt-oss-20b",                       name: "GPT OSS 20B",           icon: "openai.png",          stats: {consistency: 7, accuracy: 7, latency: 9, mastery: 7} }
+  - { id: "@cf/openai/gpt-oss-120b",                      name: "GPT OSS 120B",          icon: "openai.png" }
+  - { id: "@cf/openai/gpt-oss-20b",                       name: "GPT OSS 20B",           icon: "openai.png" }
 
   # Qwen
-  - { id: "@cf/qwen/qwen3.8-27b",                         name: "Qwen 3.8 27B*",         icon: "qwen-color.png",      stats: {consistency: 8, accuracy: 8, latency: 8, mastery: 8} }
+  - { id: "@cf/qwen/qwen3.8-27b",                         name: "Qwen 3.8 27B*",         icon: "qwen-color.png" }
 
   # Zhipu AI
-  - { id: "@cf/zai-org/glm-4.7-flash",                    name: "GLM 4.7 Flash",         icon: "zai.png",             stats: {consistency: 8, accuracy: 8, latency: 8, mastery: 8} }
+  - { id: "@cf/zai-org/glm-4.7-flash",                    name: "GLM 4.7 Flash",         icon: "zai.png" }
+
+
+# ==============================================================================
+# Legacy: Ollama Cloud (disabled — no longer free)
+# ==============================================================================
+# api_ollama:
+#   base_url: https://ollama.com/v1
+#   key: ""
+#
+# default_model:
+#   ollama: gpt-oss:20b-cloud
+#
+# title_model:
+#   ollama: gemma4:31b-cloud
+#
+# rewrite_model:
+#   ollama: gemma4:31b-cloud
+#
+# search_gate_model:
+#   ollama: gemma4:31b-cloud
+#
+# compact_model:
+#   ollama: gemma4:31b-cloud
+#
+# models_ollama:
+#   # Google
+#   - { id: gemma4:cloud,                   name: "Gemma 4 Plus*",             icon: "google-color.png" }
+#   - { id: gemma4:31b-cloud,               name: "Gemma 4 31B*",              icon: "google-color.png" }
+#
+#   # NVIDIA
+#   - { id: nemotron-3-ultra:cloud,         name: "Nemotron 3 Ultra",          icon: "nvidia-color.png" }
+#   - { id: nemotron-3-super:cloud,         name: "Nemotron 3 Super",          icon: "nvidia-color.png" }
+#   - { id: nemotron-3-nano:30b-cloud,      name: "Nemotron 3 Nano",           icon: "nvidia-color.png" }
+#
+#   # OpenAI
+#   - { id: gpt-oss:120b-cloud,             name: "GPT OSS 120B",              icon: "openai.png" }
+#   - { id: gpt-oss:20b-cloud,              name: "GPT OSS 20B",               icon: "openai.png" }
+#
+#   # Reflection AI
+#   - { id: beam:cloud,                     name: "Beam 501B A23B",            icon: "moonshot.png" }

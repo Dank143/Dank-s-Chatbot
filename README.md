@@ -15,18 +15,19 @@ A self-hosted AI chat interface powered by [NVIDIA NIM](https://build.nvidia.com
 ## Features
 
 - **Multi-provider** — switch between NVIDIA NIM, Ollama, and Cloudflare AI (or any OpenAI-compatible endpoint) via a pill toggle
-- **Multi-model support** — switch models mid-conversation; full history is always passed to the new model
+- **Context-aware history** — older conversation turns are summarized while recent turns are retained, keeping long chats within the selected model's input budget
 - **Duo Mode** — chat with two models simultaneously side-by-side to compare responses; supports independent scrolling and synchronized retries
 - **Dynamic Personas** — switch between custom persona profiles (e.g., sarcastic, therapist, drunk) on the fly, seamlessly injected into the system prompt.
 - **Streaming responses** with real-time token rendering and a **stop button** to cancel generation at any time
 - **Persistent chat history** — all conversations stored in a local SQLite database
+- **Token-limit thinking summaries** — when thinking is cut off by the model's output limit, its progress is summarized separately from the conversation
 - **Starred / recent chats** in a collapsible sidebar; auto-titles chats from the first message
 - **Chat Search & Management** — search through all past conversations, bulk select, bulk star/unstar, and bulk delete chats via a dedicated modal
 - **Markdown + math** — rendered via marked.js, highlight.js, and KaTeX (LaTeX math blocks)
 - **Edit & retry** — inline-edit any user message; retry the last assistant response
 - **Copy & download** — copy button on messages and code blocks; download button on code blocks
 - **Image attachments** — attach images or paste copied pictures and screenshots directly into the input; passed as base64 to vision-capable models
-- **Document attachments** — attach PDF, DOCX, PPTX, XLSX, or plain text files (25 MB maximum); text is extracted and sent as context (up to 143 000 chars)
+- **Document attachments** — attach PDF, DOCX, PPTX, XLSX, or plain text files (25 MB maximum; up to 143,000 extracted characters); original text remains in chat storage, is chunked for retrieval, and relevant excerpts are added to prompts within the context budget
 - **Web search** — globe toggle enables a hosted Exa → Tavily → Firecrawl search-and-extraction cascade with a 15-second deadline; results are reranked through local ONNX embeddings (`fastembed`), and search can auto-trigger from intent phrases
 - **Dark / light theme** toggle, persisted in `localStorage`
 - **Settings modal** — configure API key, base URL, generation temperature, and UI behaviors (like auto-scrolling); key verification built in
@@ -47,6 +48,7 @@ Dank's Chatbot/
 │   ├── config.py        # config.yaml loading, environment overrides, personas
 │   ├── database.py      # SQLite initialization, migrations, and helpers
 │   ├── llm.py           # LLM client/stream wrapper and message construction
+│   ├── context.py       # History summaries, document indexing/retrieval, and prompt budgets
 │   ├── schemas.py       # Pydantic request/response models
 │   ├── routers/
 │   │   ├── chats.py     # Chat CRUD (create, list, get, update, delete)
@@ -185,12 +187,11 @@ api_cloudflare:
 
 defaults:
   max_tokens: 15000           # hard cap on output tokens
-  max_history_messages: 50    # most recent message records passed to the model
   max_search_urls: 5          # URLs fetched per web search
   temperature: 0.5            # 0 = deterministic, 1 = creative
   system_prompt: ""           # fallback if .system_prompt file absent
 
-# ... default models, title models, compact_model, and embed_model_fastembed definitions
+# ... default models, title models, thinking_summary_model, compact_model fallback, and embed_model_fastembed definitions
 
 models_nim:
   - id: meta/llama-3.3-70b-instruct

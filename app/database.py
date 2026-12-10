@@ -38,7 +38,13 @@ def init_db() -> None:
                 starred    INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                duo_mode   INTEGER NOT NULL DEFAULT 0
+                duo_mode   INTEGER NOT NULL DEFAULT 0,
+                thinking_summary TEXT,
+                thinking_summary2 TEXT,
+                history_summary TEXT,
+                history_summary2 TEXT,
+                history_summary_msg_id TEXT,
+                history_summary_msg_id2 TEXT
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id          TEXT PRIMARY KEY,
@@ -83,23 +89,40 @@ def init_db() -> None:
             conn.execute("ALTER TABLE chats ADD COLUMN model2 TEXT")
         if "persona2" not in chat_columns:
             conn.execute("ALTER TABLE chats ADD COLUMN persona2 TEXT")
+        if "thinking_summary" not in chat_columns:
+            conn.execute("ALTER TABLE chats ADD COLUMN thinking_summary TEXT")
+        if "thinking_summary2" not in chat_columns:
+            conn.execute("ALTER TABLE chats ADD COLUMN thinking_summary2 TEXT")
+        if "history_summary" not in chat_columns:
+            conn.execute("ALTER TABLE chats ADD COLUMN history_summary TEXT")
+        if "history_summary2" not in chat_columns:
+            conn.execute("ALTER TABLE chats ADD COLUMN history_summary2 TEXT")
+        if "history_summary_msg_id" not in chat_columns:
+            conn.execute("ALTER TABLE chats ADD COLUMN history_summary_msg_id TEXT")
+        if "history_summary_msg_id2" not in chat_columns:
+            conn.execute("ALTER TABLE chats ADD COLUMN history_summary_msg_id2 TEXT")
         if "persona" not in message_columns:
             conn.execute("ALTER TABLE messages ADD COLUMN persona TEXT")
-
-        if "summary" not in chat_columns:
-            conn.execute("ALTER TABLE chats ADD COLUMN summary TEXT")
-        if "summary2" not in chat_columns:
-            conn.execute("ALTER TABLE chats ADD COLUMN summary2 TEXT")
-        if "summary_msg_id" not in chat_columns:
-            conn.execute("ALTER TABLE chats ADD COLUMN summary_msg_id TEXT")
-        if "summary_msg_id2" not in chat_columns:
-            conn.execute("ALTER TABLE chats ADD COLUMN summary_msg_id2 TEXT")
-        if "compacting" not in chat_columns:
-            conn.execute("ALTER TABLE chats ADD COLUMN compacting INTEGER NOT NULL DEFAULT 0")
 
         # Index: every send/regenerate queries messages by (chat_id, created_at).
         # Without this, SQLite full-scans the entire table on every request.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, created_at)")
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS document_chunks (
+                chat_id        TEXT NOT NULL,
+                message_id     TEXT NOT NULL,
+                document_name  TEXT NOT NULL,
+                document_index INTEGER NOT NULL,
+                chunk_index    INTEGER NOT NULL,
+                content        TEXT NOT NULL,
+                embedding      TEXT,
+                PRIMARY KEY (message_id, document_index, chunk_index),
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+                FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_document_chunks_chat
+                ON document_chunks(chat_id, document_index, chunk_index);
+        """)
 
 
 def now_iso() -> str:

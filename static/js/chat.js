@@ -9,6 +9,7 @@ import {
   duoToggleBtn, duoModelSelectorBtn, duoModelSep,
   collapsedStarList, collapsedRecentList,
   PROVIDERS, getModelProvider, getProviderDefaultModel, providerHasKey,
+  applyUsageCreditCheat,
 } from './state.js';
 import { api } from './api.js';
 import { clearPendingFiles } from './files.js';
@@ -431,19 +432,23 @@ export async function openChat(chatId) {
   }
 
   // Restore the models in the UI selectors from the last conversation turn.
-  // Also sync state.provider so the picker opens on the correct NIM/Ollama tab.
+  // Also sync state.provider so the picker opens on the correct NIM/Cloudflare tab.
   if (lastModel1) {
-    state.selectedModel = lastModel1;
     const provider = getModelProvider(lastModel1);
-    if (provider && provider !== state.provider) setProvider(provider);
-    // Re-apply the correct selected model because setProvider may have reset it.
-    state.selectedModel = lastModel1;
+    if (provider) {
+      if (provider !== state.provider) setProvider(provider);
+      // Re-apply the correct selected model because setProvider may have reset it.
+      state.selectedModel = lastModel1;
+    } else if (!getModelProvider(state.selectedModel)) {
+      const fallbackProvider = PROVIDERS.find(providerHasKey) || state.provider;
+      if (fallbackProvider) setProvider(fallbackProvider);
+    }
     updateModelLabel();
   }
   if (state.duoMode) {
-    if (lastModel2) {
+    if (lastModel2 && getModelProvider(lastModel2)) {
       state.selectedModel2 = lastModel2;
-    } else if (!state.selectedModel2) {
+    } else if (!state.selectedModel2 || !getModelProvider(state.selectedModel2)) {
       const provider = getModelProvider(state.selectedModel);
       state.selectedModel2 = getProviderDefaultModel(provider) || state.selectedModel;
     }
@@ -451,7 +456,6 @@ export async function openChat(chatId) {
   }
 
   messageInput.focus();
-  startCompactionPolling();
 }
 
 export async function createNewChat() {
@@ -501,6 +505,21 @@ export async function sendMessage() {
   const documents = state.pendingFiles.filter(f => f.kind === 'document').map(f => ({ name: f.name, text: f.text }));
   if ((!content && images.length === 0 && documents.length === 0) || state.streaming) return;
 
+  if (images.length === 0 && documents.length === 0) {
+    const cheatNotice = applyUsageCreditCheat(content);
+    if (cheatNotice) {
+      messageInput.value = '';
+      autoResize();
+      updateSendBtn();
+      const prevPlaceholder = messageInput.placeholder;
+      messageInput.placeholder = cheatNotice;
+      setTimeout(() => {
+        if (messageInput.placeholder === cheatNotice) messageInput.placeholder = prevPlaceholder;
+      }, 2500);
+      return;
+    }
+  }
+
   if (!state.activeChatId) {
     await createNewChat();
   }
@@ -515,33 +534,7 @@ export async function sendMessage() {
   endStreaming();
   updateSendBtn();
   messageInput.focus();
-  startCompactionPolling();
   await loadChats();
-}
-
-let compactionPollingInterval = null;
-
-export function startCompactionPolling() {
-  if (compactionPollingInterval) clearInterval(compactionPollingInterval);
-  if (!state.activeChatId) return;
-
-  const popup = $('compactionPopup');
-  
-  compactionPollingInterval = setInterval(async () => {
-    try {
-      const res = await api(`/chats/${state.activeChatId}/compacting`);
-      if (res && res.compacting === 1) {
-        popup.style.display = 'flex';
-      } else if (res && res.compacting === 0) {
-        popup.style.display = 'none';
-        clearInterval(compactionPollingInterval);
-        compactionPollingInterval = null;
-      }
-    } catch (e) {
-      clearInterval(compactionPollingInterval);
-      compactionPollingInterval = null;
-    }
-  }, 1000);
 }
 
 export function confirmDialog(message, okText = 'Delete', okBtnClass = 'btn-danger') {

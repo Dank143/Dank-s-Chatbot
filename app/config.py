@@ -32,6 +32,7 @@ class ModelConfig(TypedDict, total=False):
     description: str
     reasoning: str
     stats: dict[str, int]
+    context_window_tokens: int
 
 
 ConfigData = dict[str, Any]
@@ -40,22 +41,22 @@ _config_cache: ConfigData = {}
 _config_mtime: float = 0.0
 _config_checked: float = 0.0
 _yaml_nim_key: str = ""   # YAML fallback key
-_yaml_ollama_key: str = ""
+# _yaml_ollama_key: str = ""  # Legacy: Ollama Cloud disabled (no longer free)
 _yaml_cloudflare_key: str = ""
 # model_id -> (provider, model_entry) for O(1) lookups
 _model_index: dict[str, tuple[str, ModelConfig]] = {}
 
-PROVIDERS: tuple[str, ...] = ("nim", "ollama", "cloudflare")
+PROVIDERS: tuple[str, ...] = ("nim", "cloudflare")  # Legacy: "ollama" disabled
 ENV_KEY_BY_PROVIDER: dict[str, str] = {
     "nim": "NVIDIA_API_KEY",
-    "ollama": "OLLAMA_API_KEY",
+    # "ollama": "OLLAMA_API_KEY",  # Legacy: Ollama Cloud disabled
     "cloudflare": "CLOUDFLARE_API_KEY",
 }
 
 
 def load_config() -> ConfigData:
     """Return cached config.yaml, re-reading only when the file's mtime changes."""
-    global _config_cache, _config_mtime, _config_checked, _yaml_nim_key, _yaml_ollama_key, _yaml_cloudflare_key, _model_index
+    global _config_cache, _config_mtime, _config_checked, _yaml_nim_key, _yaml_cloudflare_key, _model_index
     now = time.monotonic()
     if now - _config_checked >= CONFIG_STAT_TTL_SECONDS:
         _config_checked = now
@@ -68,7 +69,7 @@ def load_config() -> ConfigData:
             _config_cache = loaded_config
             _config_mtime = mtime
             _yaml_nim_key = _config_cache.get("api_nim", {}).get("key", "")
-            _yaml_ollama_key = _config_cache.get("api_ollama", {}).get("key", "")
+            # _yaml_ollama_key = _config_cache.get("api_ollama", {}).get("key", "")
             _yaml_cloudflare_key = _config_cache.get("api_cloudflare", {}).get("key", "")
             # Rebuild the model index on config reload.
             idx: dict[str, tuple[str, ModelConfig]] = {}
@@ -85,8 +86,9 @@ def load_config() -> ConfigData:
     # Env keys override YAML keys; fall back to YAML if env is unset.
     env_nim = os.environ.get("NVIDIA_API_KEY", "")
     _config_cache.setdefault("api_nim", {})["key"] = env_nim or _yaml_nim_key
-    env_ollama = os.environ.get("OLLAMA_API_KEY", "")
-    _config_cache.setdefault("api_ollama", {})["key"] = env_ollama or _yaml_ollama_key
+    # Legacy: Ollama Cloud disabled
+    # env_ollama = os.environ.get("OLLAMA_API_KEY", "")
+    # _config_cache.setdefault("api_ollama", {})["key"] = env_ollama or _yaml_ollama_key
     env_cloudflare = os.environ.get("CLOUDFLARE_API_KEY", "")
     _config_cache.setdefault("api_cloudflare", {})["key"] = env_cloudflare or _yaml_cloudflare_key
     env_cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
@@ -108,12 +110,13 @@ def provider_api(provider: str) -> ProviderApiConfig:
         env_url = os.environ.get("NVIDIA_BASE_URL")
         if env_url:
             base_url = env_url
-    elif provider == "ollama":
-        env_url = os.environ.get("OLLAMA_BASE_URL") or os.environ.get("OLLAMA_HOST")
-        if env_url:
-            base_url = env_url
-            if not base_url.endswith("/v1") and not base_url.endswith("/v1/"):
-                base_url = base_url.rstrip("/") + "/v1"
+    # Legacy: Ollama Cloud disabled
+    # elif provider == "ollama":
+    #     env_url = os.environ.get("OLLAMA_BASE_URL") or os.environ.get("OLLAMA_HOST")
+    #     if env_url:
+    #         base_url = env_url
+    #         if not base_url.endswith("/v1") and not base_url.endswith("/v1/"):
+    #             base_url = base_url.rstrip("/") + "/v1"
     elif provider == "cloudflare":
         env_url = os.environ.get("CLOUDFLARE_BASE_URL")
         env_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
@@ -173,7 +176,9 @@ def set_env_var(env_var: str, value: str) -> None:
 
 def set_env_key(provider: str, key: str) -> None:
     """Write the API key for *provider* to .env and update os.environ in-process."""
-    env_var = ENV_KEY_BY_PROVIDER.get(provider, "NVIDIA_API_KEY")
+    env_var = ENV_KEY_BY_PROVIDER.get(provider)
+    if not env_var:
+        return
     set_env_var(env_var, key)
 
 

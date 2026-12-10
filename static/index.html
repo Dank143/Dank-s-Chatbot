@@ -121,7 +121,7 @@
         <div class="avatar">D</div>
         <div class="user-info">
           <span class="user-name">Don B. Akunt</span>
-          <span class="user-subtext">Premium plan</span>
+          <span class="user-subtext">Ultra Plan</span>
         </div>
         <span class="plan-badge">Badass Admin</span>
       </div>
@@ -130,13 +130,6 @@
 
   <!-- ═══════════════════════════  MAIN  ═══════════════════════════════ -->
   <main class="main" id="main">
-
-    <!-- Compacting popup -->
-    <div class="compaction-popup" id="compactionPopup" style="display:none">
-      <div class="compaction-spinner"></div>
-      <span>Auto-compacting memory</span>
-      <!-- <span class="thinking-dots"></span> -->
-    </div>
 
     <!-- top bar -->
     <header class="topbar">
@@ -315,13 +308,27 @@
             <div id="dropdownBackdrop" style="display: none; position: fixed; inset: 0; z-index: 100;"></div>
             <div class="model-dropup" id="modelDropdown" style="display: none; position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%); z-index: 101;">
               <div class="provider-select-wrap">
-                <button type="button" class="provider-select-btn" id="providerSelectBtn">
-                  <span id="providerSelectLabel">NVIDIA NIM</span>
-                </button>
-                <div class="provider-select-menu" id="providerSelectMenu" style="display: none;">
-                  <button class="provider-opt" data-provider="nim">NVIDIA NIM</button>
-                  <button class="provider-opt" data-provider="ollama">Ollama Cloud</button>
-                  <button class="provider-opt" data-provider="cloudflare">Cloudflare AI</button>
+                <div class="provider-toggle-pill" id="providerTogglePill" role="tablist" aria-label="Model provider">
+                  <!-- <button type="button" class="provider-opt" data-provider="nim" role="tab">NVIDIA NIM</button> -->
+                  <button type="button" class="provider-opt" data-provider="nim" role="tab">Frontier LLM</button>
+                  <!-- Legacy: Ollama Cloud disabled (no longer free) -->
+                  <!-- <button type="button" class="provider-opt" data-provider="ollama" role="tab">Ollama Cloud</button> -->
+                  <button type="button" class="provider-opt" data-provider="cloudflare" role="tab">Cloudflare AI</button>
+                </div>
+              </div>
+              <div class="reasoning-effort-wrap" id="reasoningEffortWrap">
+                <div class="reasoning-effort-header">
+                  <span class="reasoning-effort-title">Reasoning Effort:</span>
+                  <span class="reasoning-effort-value" id="reasoningEffortLabel">Min</span>
+                </div>
+                <div class="reasoning-effort-slider" id="reasoningEffortSlider" data-active="low" role="slider" aria-label="Reasoning effort" aria-valuemin="0" aria-valuemax="2" aria-valuenow="0" aria-valuetext="Min" tabindex="0">
+                  <div class="reasoning-effort-track">
+                    <div class="reasoning-effort-fill"></div>
+                    <span class="effort-dot" data-effort="low"></span>
+                    <span class="effort-dot" data-effort="medium"></span>
+                    <span class="effort-dot" data-effort="high"></span>
+                    <div class="reasoning-effort-thumb"></div>
+                  </div>
                 </div>
               </div>
               <div class="model-dropup-body" id="dropdownList"></div>
@@ -462,12 +469,13 @@
         </button>
       </div>
 
-      <div class="settings-section">
+      <div class="settings-section" id="settingsProvidersSection">
         <div class="settings-section-title">
           Providers
           <div class="provider-pill" id="settingsProviderPill">
             <button class="pill-opt active" data-provider="nim">NVIDIA NIM</button>
-            <button class="pill-opt" data-provider="ollama">Ollama Cloud</button>
+            <!-- Legacy: Ollama Cloud disabled (no longer free) -->
+            <!-- <button class="pill-opt" data-provider="ollama">Ollama Cloud</button> -->
             <button class="pill-opt" data-provider="cloudflare">Cloudflare AI</button>
           </div>
         </div>
@@ -557,6 +565,17 @@
             </label>
           </div>
         </div>
+      </div>
+
+      <div class="settings-section" id="usageCreditSection">
+        <div class="settings-section-title">Usage Credit</div>
+        <div class="settings-field">
+          <div>
+            <div class="settings-label">Current Plan: Ultra</div>
+            <p class="settings-hint">Quota resets daily at 00:00 UTC.</p>
+          </div>
+        </div>
+        <div class="usage-credit-list" id="usageCreditList"></div>
       </div>
 
       <div class="settings-actions">

@@ -3,7 +3,7 @@ import { loadTheme } from './theme.js';
 import { loadModels, loadPersonas } from './models.js?v=1.3';
 import { loadChats, showWelcome, openChat } from './chat.js?v=1.1';
 import { setupEventListeners } from './events.js?v=1.1';
-import { copyCode, copyMessage, editMessage, retryMessage, retryDuoMessage, downloadCode } from './messages.js?v=1.1';
+import { copyCode, copyMessage, editMessage, retryMessage, retryDuoMessage, downloadCode } from './messages.js?v=1.2';
 import { ChatSearchModal } from './search.js';
 import { state } from './state.js';
 
@@ -45,7 +45,7 @@ async function init() {
   showWelcome();
   setTimeout(() => {
     const wrap = document.querySelector('.tips-wrap');
-    if (!wrap) return;
+    if (!wrap || wrap.style.display === 'none') return;
     wrap.classList.add('tips-show');
     setTimeout(() => wrap.classList.remove('tips-show'), 7000);
   }, 6900);

@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 
 from app.config import load_config
-from app.llm import race_models, get_client
+from app.llm import race_models, get_client, provider_create_kwargs
 from .cache import get_cached_config
 
 _log = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ async def _rewrite_query(raw: str, context: str = "") -> dict:
     )
     user_content = f"Conversation so far:\n{context}\n\nLatest message: {raw}\nSearch query:" if context else raw
 
-    async def _fetch(client, model) -> dict | None:
+    async def _fetch(client, model, provider: str) -> dict | None:
         try:
             _log.info("Query rewrite started using model %s", model)
             resp = await client.chat.completions.create(
@@ -45,6 +45,7 @@ async def _rewrite_query(raw: str, context: str = "") -> dict:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
                 ],
+                **provider_create_kwargs(provider, model=model),
             )
             raw_output = (resp.choices[0].message.content or "").strip()
             _log.info("[Background] %s query rewrite completed: %r", model, raw_output)
@@ -67,16 +68,16 @@ async def _rewrite_query(raw: str, context: str = "") -> dict:
     cfg = await get_cached_config(load_config)
     rewrite_models = cfg.get("rewrite_model", {})
     nim_model = rewrite_models.get("nim")
-    ollama_model = rewrite_models.get("ollama")
+    # ollama_model = rewrite_models.get("ollama")  # Legacy: Ollama Cloud disabled
     cloudflare_model = rewrite_models.get("cloudflare")
     
-    nim_task = asyncio.create_task(_fetch(get_client("nim"), nim_model)) if nim_model else None
-    ollama_task = asyncio.create_task(_fetch(get_client("ollama"), ollama_model)) if ollama_model else None
-    cloudflare_task = asyncio.create_task(_fetch(get_client("cloudflare"), cloudflare_model)) if cloudflare_model else None
+    nim_task = asyncio.create_task(_fetch(get_client("nim"), nim_model, "nim")) if nim_model else None
+    # ollama_task = asyncio.create_task(_fetch(get_client("ollama"), ollama_model, "ollama")) if ollama_model else None
+    cloudflare_task = asyncio.create_task(_fetch(get_client("cloudflare"), cloudflare_model, "cloudflare")) if cloudflare_model else None
 
     res = await race_models(
         tasks=[
-            (ollama_task, "Ollama"),
+            # (ollama_task, "Ollama"),  # Legacy: Ollama Cloud disabled
             (nim_task, "NIM"),
             (cloudflare_task, "Cloudflare"),
         ],

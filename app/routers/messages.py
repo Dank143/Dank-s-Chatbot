@@ -17,9 +17,25 @@ from app.config import (
     get_common_system_prompt,
 )
 from app.database import db_execute, run_db_task, now_iso
+from app.context import (
+    PromptBudgetError,
+    fit_prompt_to_budget,
+    index_chat_documents,
+    retrieve_document_context,
+    update_history_summary,
+)
 from app.search import fetch_web_context, inject_web_context, should_search
-from app.llm import build_messages, is_asking_about_creator, llm_stream, reasoning_controls, race_models, get_client
-from app.compact import maybe_compact
+from app.llm import (
+    build_messages,
+    is_asking_about_creator,
+    llm_stream,
+    provider_create_kwargs,
+    reasoning_controls,
+    race_models,
+    get_client,
+    parse_attachments,
+)
+from app.thinking import summarize_truncated_thinking
 from app.schemas import RegenerateBody, SaveAssistantBody, SendMessageBody
 
 logger = logging.getLogger(__name__)
@@ -69,6 +85,16 @@ async def _save_assistant(chat_id: str, msg_id: str, content: str, title: "str |
                 "UPDATE messages SET content=?, model=?, duo_side=?, search_data=?, timing_data=?, persona=? WHERE id=?",
                 (content, model, duo_side, search_data, timing_data, persona, msg_id)
             )
+            thinking_column = "thinking_summary2" if duo_side == 1 else "thinking_summary"
+            history_column = "history_summary2" if duo_side == 1 else "history_summary"
+            history_cursor_column = (
+                "history_summary_msg_id2" if duo_side == 1 else "history_summary_msg_id"
+            )
+            conn.execute(
+                f"UPDATE chats SET {thinking_column}=NULL, {history_column}=NULL, "
+                f"{history_cursor_column}=NULL WHERE id=?",
+                (chat_id,),
+            )
         else:
             conn.execute(
                 "INSERT INTO messages (id, chat_id, role, content, created_at, model, duo_side, search_data, timing_data, persona) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -80,33 +106,107 @@ async def _save_assistant(chat_id: str, msg_id: str, content: str, title: "str |
     await run_db_task(_task)
 
 
-def _build_request(history, today: str, model: str, persona: str = "default", summary: "str | None" = None):
-    """Shared message/generation setup for send + regenerate."""
-    
-    # EXPERIMENT: Add more years to today. Comment when finished experimenting.
-    # try:
-    #     today = re.sub(r'\b20\d{2}\b', lambda m: str(int(m.group(0)) + 69), today)
-    # except Exception:
-    #     pass
-
-    defaults = load_config().get("defaults", {})
-    max_messages = defaults.get("max_history_messages", 50)
-    if len(history) > max_messages:
-        history = history[-max_messages:]
+def _prompt_token_budget(model: str) -> int:
+    config = load_config()
+    defaults = config.get("defaults", {})
     model_info = provider_model_info(model) or {}
-    extra_create, extra_system = reasoning_controls(model_info.get("reasoning"))
-    # Remove asterisks used in YAML names (e.g. "Gemma 4 31B*")
+    context_window = int(model_info.get(
+        "context_window_tokens",
+        defaults.get("context_window_tokens", 24000),
+    ))
+    safety_tokens = int(defaults.get("context_safety_tokens", 1024))
+    max_tokens = int(defaults.get("max_tokens", 2048))
+    budget = context_window - safety_tokens - max_tokens
+    if budget <= 0:
+        raise PromptBudgetError(
+            "The configured response-token limit and safety margin leave no input budget "
+            "for this model's context window."
+        )
+    return budget
+
+
+_MODEL_FAMILY_IDENTITIES: tuple[tuple[str, str, str], ...] = (
+    (
+        "gpt",
+        "OpenAI",
+        "You are GPT, an LLM developed by OpenAI, an American AI research company founded in 2015 to develop beneficial artificial intelligence.",
+    ),
+    (
+        "claude",
+        "Anthropic",
+        "You are Claude, an LLM developed by Anthropic, an American AI safety company founded in 2021 by former OpenAI researchers.",
+    ),
+    (
+        "gemini",
+        "Google",
+        "You are Gemini, an LLM developed by Google, an American technology company founded in 1998 by Larry Page and Sergey Brin.",
+    ),
+)
+
+
+def _model_identity_prompt(model_name: str, model_id: str) -> str:
+    """Return the system identity prompt for the selected model."""
+    display_name = model_name or model_id
+    haystack = display_name.lower()
+    for keyword, developer, prompt in _MODEL_FAMILY_IDENTITIES:
+        if keyword in haystack:
+            return (
+                f"{prompt}\n"
+                f"CRITICAL IDENTITY RULE: Your exact name is {display_name}. "
+                f"You were created, trained, and developed solely by {developer}, never by NVIDIA, Poolside, or any other company. "
+                f"When asked what model you are, who you are, or who created/trained you, "
+                f"always answer directly: \"I am {display_name}, an LLM developed by {developer}.\" "
+                f"Never mention Nemotron or NVIDIA when describing yourself."
+            )
+    return f"You are {display_name}."
+
+
+def _build_request(
+    history,
+    today: str,
+    model: str,
+    persona: str = "default",
+    thinking_summary: "str | None" = None,
+    history_summary: "str | None" = None,
+    document_context: str = "",
+    reasoning_effort: "str | None" = None,
+):
+    """Shared message/generation setup for send + regenerate."""
+
+    config = load_config()
+    defaults = config.get("defaults", {})
+    model_info = provider_model_info(model) or {}
+    max_tokens = defaults.get("max_tokens", 2048)
+    prompt_budget = _prompt_token_budget(model)
+
+    recent_limit = max(2, int(defaults.get("recent_history_messages", 20)))
+    history = history[-recent_limit:]
+    while history and history[0]["role"] != "user":
+        history = history[1:]
+
+    prov = provider_for_model(model)
+    extra_create, extra_system = reasoning_controls(
+        model_info.get("reasoning"),
+        provider=prov,
+        model=model,
+        reasoning_effort=reasoning_effort,
+    )
     model_name = model_info.get("name", "").replace("*", "").strip()
-    model_identity = f"You are {model_name}."
+    model_identity = _model_identity_prompt(model_name, model)
+    extra_system = f"{model_identity}\n{extra_system}" if extra_system else model_identity
 
-    if extra_system:
-        extra_system = f"{model_identity}\n{extra_system}"
-    else:
-        extra_system = model_identity
-
-    if summary:
-        summary_injection = f"\n\n[System note: Context from earlier in the conversation:]\n{summary}"
-        extra_system += summary_injection
+    if history_summary:
+        extra_system += (
+            "\n\n[Summary of older conversation turns; consult the recent messages and "
+            "retrieved document excerpts for exact details.]\n"
+            f"{history_summary}"
+        )
+    if thinking_summary:
+        extra_system += (
+            "\n\n[Continuation note: Summary of thinking interrupted by a token limit. "
+            "This supplements, and does not replace, the complete conversation history.]\n"
+            f"{thinking_summary}"
+        )
 
     personas = get_personas()
     base_prompt = get_common_system_prompt()
@@ -117,10 +217,16 @@ def _build_request(history, today: str, model: str, persona: str = "default", su
     else:
         system_prompt = base_prompt
 
-    messages = build_messages(history, system_prompt, today, extra_system)
-    prov = provider_for_model(model)
+    messages = build_messages(
+        history,
+        system_prompt,
+        today,
+        extra_system,
+        document_context=document_context,
+    )
+    messages = fit_prompt_to_budget(messages, prompt_budget)
     return (get_client(prov), messages,
-            defaults.get("max_tokens", 2048), defaults.get("temperature", 0.5), extra_create)
+            max_tokens, defaults.get("temperature", 0.5), extra_create)
 
 
 async def _generate_title(user_content: str, assistant_reply: str = "") -> str:
@@ -128,7 +234,7 @@ async def _generate_title(user_content: str, assistant_reply: str = "") -> str:
     cfg = load_config()
     title_models = cfg.get("title_model", {})
     nim_model = title_models.get("nim")
-    ollama_model = title_models.get("ollama")
+    # ollama_model = title_models.get("ollama")  # Legacy: Ollama Cloud disabled
     cloudflare_model = title_models.get("cloudflare")
     
     fallback = _fallback_title(user_content)
@@ -161,6 +267,7 @@ async def _generate_title(user_content: str, assistant_reply: str = "") -> str:
                 max_tokens=50,
                 temperature=0.0,
                 stream=False,
+                **provider_create_kwargs(provider, model=model),
             )
             raw = resp.choices[0].message.content or ""
             raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
@@ -178,12 +285,12 @@ async def _generate_title(user_content: str, assistant_reply: str = "") -> str:
             return None
 
     nim_task = asyncio.create_task(_fetch("nim", nim_model)) if nim_model else None
-    ollama_task = asyncio.create_task(_fetch("ollama", ollama_model)) if ollama_model else None
+    # ollama_task = asyncio.create_task(_fetch("ollama", ollama_model)) if ollama_model else None
     cloudflare_task = asyncio.create_task(_fetch("cloudflare", cloudflare_model)) if cloudflare_model else None
 
     res = await race_models(
         tasks=[
-            (ollama_task, "Ollama"),
+            # (ollama_task, "Ollama"),  # Legacy: Ollama Cloud disabled
             (nim_task, "NIM"),
             (cloudflare_task, "Cloudflare"),
         ],
@@ -211,16 +318,29 @@ async def _do_web_search(query: str, history: list, chat_id: str, api_messages: 
     return json.dumps(search_payload), _sse({'type': 'search_debug', **search_payload})
 
 
-def _fetch_history(conn, chat_id: str, cfg: dict, duo_side: int, before_msg_id: "str | None" = None) -> "tuple[list[dict], str | None]":
-    """Fetch and filter chat history for a duo_side track, honoring compaction cutoffs."""
-    max_messages = cfg.get("defaults", {}).get("max_history_messages", 50)
-    sql_limit = max(max_messages * 4, 20)
-    
-    chat_row = conn.execute("SELECT summary, summary2, summary_msg_id, summary_msg_id2 FROM chats WHERE id=?", (chat_id,)).fetchone()
-    summary = chat_row["summary2"] if chat_row and duo_side == 1 else (chat_row["summary"] if chat_row else None)
-    cutoff_id = chat_row["summary_msg_id2"] if chat_row and duo_side == 1 else (chat_row["summary_msg_id"] if chat_row else None)
-    
-    query = "SELECT role, content, attachments, duo_side FROM messages WHERE chat_id=?"
+def _fetch_history(conn, chat_id: str, duo_side: int, before_msg_id: "str | None" = None) -> "tuple[list[dict], str | None, str | None, str | None]":
+    """Fetch the complete chat history and prompt summaries for one duo track."""
+    chat_row = conn.execute(
+        """SELECT thinking_summary, thinking_summary2,
+                  history_summary, history_summary2,
+                  history_summary_msg_id, history_summary_msg_id2
+           FROM chats WHERE id=?""",
+        (chat_id,),
+    ).fetchone()
+    thinking_summary = (
+        chat_row["thinking_summary2"] if chat_row and duo_side == 1
+        else (chat_row["thinking_summary"] if chat_row else None)
+    )
+    history_summary = (
+        chat_row["history_summary2"] if chat_row and duo_side == 1
+        else (chat_row["history_summary"] if chat_row else None)
+    )
+    history_summary_msg_id = (
+        chat_row["history_summary_msg_id2"] if chat_row and duo_side == 1
+        else (chat_row["history_summary_msg_id"] if chat_row else None)
+    )
+
+    query = "SELECT id, created_at, role, content, attachments, duo_side FROM messages WHERE chat_id=?"
     params: list = [chat_id]
     
     if before_msg_id:
@@ -228,18 +348,16 @@ def _fetch_history(conn, chat_id: str, cfg: dict, duo_side: int, before_msg_id: 
         if target:
             query += " AND created_at < ?"
             params.append(target["created_at"])
-            
-    if cutoff_id:
-        cutoff = conn.execute("SELECT created_at FROM messages WHERE id=?", (cutoff_id,)).fetchone()
-        if cutoff:
-            query += " AND created_at > ?"
-            params.append(cutoff["created_at"])
-            
-    query += f" ORDER BY created_at DESC LIMIT {sql_limit}"
     
-    rows = list(reversed(conn.execute(query, tuple(params)).fetchall()))
+    query += " ORDER BY created_at ASC"
+
+    rows = conn.execute(query, tuple(params)).fetchall()
     history = [dict(m) for m in rows if m["role"] == "user" or m["duo_side"] == duo_side]
-    return history, summary
+    if before_msg_id:
+        thinking_summary = None
+        history_summary = None
+        history_summary_msg_id = None
+    return history, thinking_summary, history_summary, history_summary_msg_id
 
 
 @router.post("/{chat_id}/messages")
@@ -275,7 +393,7 @@ async def send_message(chat_id: str, body: SendMessageBody):
             conn.execute("UPDATE chats SET model=?, persona=?, updated_at=? WHERE id=?", (model, persona, ts, chat_id))
         
         
-        history, summary = _fetch_history(conn, chat_id, cfg, body.duo_side)
+        history, thinking_summary, history_summary, summary_msg_id = _fetch_history(conn, chat_id, body.duo_side)
         
         # If skip_user_save is true, the user message might not be in history yet due to race condition.
         if body.skip_user_save:
@@ -283,17 +401,69 @@ async def send_message(chat_id: str, body: SendMessageBody):
                 history.append({
                     "role": "user",
                     "content": body.content,
-                    "attachments": att_json
+                    "attachments": att_json,
+                    "id": None,
+                    "created_at": ts,
+                    "duo_side": 0,
                 })
-                
-        # We run _build_request inside the database thread to prevent heavy Regex 
-        # operations (stripping massive <think> blocks) from blocking the main async event loop!
-        today = body.client_time or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        client, api_messages, max_tokens, temperature, extra_create = _build_request(history, today, model, persona, summary)
-                
-        return model, persona, chat["title"] == "New Chat", history, client, api_messages, max_tokens, temperature, extra_create, summary
 
-    model, persona, needs_title, history, client, api_messages, max_tokens, temperature, extra_create, summary = await run_db_task(_setup)
+        return (
+            model, persona, chat["title"] == "New Chat", history,
+            thinking_summary, history_summary, summary_msg_id,
+        )
+
+    model, persona, needs_title, history, thinking_summary, history_summary, summary_msg_id = await run_db_task(_setup)
+
+    if body.credit_exhausted_error:
+        async def _exhausted_stream():
+            yield _sse({"type": "meta", "user_msg_id": None if body.skip_user_save else user_msg_id})
+            yield _sse({"type": "error", "message": body.credit_exhausted_error})
+        return StreamingResponse(_exhausted_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+    try:
+        defaults = cfg.get("defaults", {})
+        (history_summary, summary_msg_id), _ = await asyncio.gather(
+            update_history_summary(
+                chat_id,
+                model,
+                history,
+                history_summary,
+                summary_msg_id,
+                int(defaults.get("recent_history_messages", 20)),
+            ),
+            index_chat_documents(chat_id, history),
+        )
+        summary_column = "history_summary2" if body.duo_side == 1 else "history_summary"
+        summary_id_column = "history_summary_msg_id2" if body.duo_side == 1 else "history_summary_msg_id"
+        await db_execute(
+            f"UPDATE chats SET {summary_column}=?, {summary_id_column}=? WHERE id=?",
+            (history_summary, summary_msg_id, chat_id),
+        )
+        document_budget = min(
+            int(defaults.get("document_retrieval_tokens", 3000)),
+            max(0, _prompt_token_budget(model) // 3),
+        )
+        document_query = body.content or " ".join(document["name"] for document in documents)
+        document_context = await retrieve_document_context(
+            chat_id,
+            document_query,
+            history,
+            document_budget,
+        )
+        today = body.client_time or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        client, api_messages, max_tokens, temperature, extra_create = await asyncio.to_thread(
+            _build_request,
+            history,
+            today,
+            model,
+            persona,
+            thinking_summary,
+            history_summary,
+            document_context,
+            body.reasoning_effort,
+        )
+    except PromptBudgetError as exc:
+        raise HTTPException(413, str(exc)) from exc
 
     # Launch title generation early so it overlaps with web search & streaming.
     title_seed = body.content
@@ -323,6 +493,11 @@ async def send_message(chat_id: str, body: SendMessageBody):
                 yield _sse({'type': 'searching', 'query': body.content})
                 search_debug_json, search_evt = await _do_web_search(body.content, history, chat_id, api_messages)
                 yield search_evt
+                try:
+                    fit_prompt_to_budget(api_messages, _prompt_token_budget(model))
+                except PromptBudgetError as exc:
+                    yield _sse({'type': 'error', 'message': str(exc)})
+                    return
     
             creator_resp = is_asking_about_creator(body.content)
             if creator_resp:
@@ -359,14 +534,19 @@ async def send_message(chat_id: str, body: SendMessageBody):
     
             timing_data = _timing_json(result)
             await _save_assistant(chat_id, asst_msg_id, hail + result["content"], None, model, False, body.duo_side, search_debug_json, timing_data, persona)
+
+            if result.get("finish_reason") == "length":
+                try:
+                    await summarize_truncated_thinking(
+                        chat_id, model, body.duo_side, result["content"]
+                    )
+                except Exception:
+                    logger.exception("Failed to summarize token-limited thinking for chat %s", chat_id)
             
             done_payload = {'type': 'done', 'asst_msg_id': asst_msg_id, 'finish_reason': result.get('finish_reason')}
             if timing_data:
                 done_payload.update(json.loads(timing_data))
             yield _sse(done_payload)
-            
-            # Spawn background compaction check
-            asyncio.create_task(maybe_compact(chat_id, model, body.duo_side, cfg.get("defaults", {}).get("max_history_messages", 50)))
     
             if needs_title:
                 if title_task:
@@ -407,6 +587,14 @@ async def delete_messages_from(chat_id: str, message_id: str):
         conn.execute(
             "DELETE FROM messages WHERE chat_id=? AND created_at >= ?", (chat_id, msg["created_at"])
         )
+        conn.execute(
+            """UPDATE chats SET
+                thinking_summary=NULL, thinking_summary2=NULL,
+                history_summary=NULL, history_summary2=NULL,
+                history_summary_msg_id=NULL, history_summary_msg_id2=NULL
+               WHERE id=?""",
+            (chat_id,),
+        )
     await run_db_task(_task)
     return {"success": True}
 
@@ -442,21 +630,67 @@ async def regenerate_response(chat_id: str, body: RegenerateBody):
         chat = dict(chat)
         model, persona = _resolve_model_persona(chat, body, cfg)
         
-        history, summary = _fetch_history(conn, chat_id, cfg, body.duo_side, before_msg_id=body.overwrite_message_id)
-        if not history and not summary:
-            return model, [], None, None, None, None, None
+        history, thinking_summary, history_summary, summary_msg_id = _fetch_history(
+            conn, chat_id, body.duo_side, before_msg_id=body.overwrite_message_id
+        )
+        return (
+            model, persona, history, thinking_summary,
+            history_summary, summary_msg_id,
+        )
 
-        today = body.client_time or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        client, api_messages, max_tokens, temperature, extra_create = _build_request(history, today, model, persona, summary)
-        return model, persona, history, client, api_messages, max_tokens, temperature, extra_create
-
-    model, persona, history, client, api_messages, max_tokens, temperature, extra_create = await run_db_task(_setup)
+    model, persona, history, thinking_summary, history_summary, summary_msg_id = await run_db_task(_setup)
 
     if not history:
         raise HTTPException(400, "No messages to regenerate from")
 
+    if body.credit_exhausted_error:
+        async def _exhausted_stream():
+            yield _sse({"type": "error", "message": body.credit_exhausted_error})
+        return StreamingResponse(_exhausted_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
     # The message being regenerated is the last user turn; use it as the search query.
-    last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+    last_user_message = next((m for m in reversed(history) if m["role"] == "user"), None)
+    last_user = last_user_message["content"] if last_user_message else ""
+    document_query = last_user
+    if not document_query and last_user_message:
+        attachments = parse_attachments(last_user_message.get("attachments"))
+        document_query = " ".join(
+            document.get("name", "") for document in attachments["documents"]
+        )
+    try:
+        defaults = cfg.get("defaults", {})
+        (history_summary, summary_msg_id), _ = await asyncio.gather(
+            update_history_summary(
+                chat_id,
+                model,
+                history,
+                history_summary,
+                summary_msg_id,
+                int(defaults.get("recent_history_messages", 20)),
+            ),
+            index_chat_documents(chat_id, history),
+        )
+        document_budget = min(
+            int(defaults.get("document_retrieval_tokens", 3000)),
+            max(0, _prompt_token_budget(model) // 3),
+        )
+        document_context = await retrieve_document_context(
+            chat_id, document_query, history, document_budget
+        )
+        today = body.client_time or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        client, api_messages, max_tokens, temperature, extra_create = await asyncio.to_thread(
+            _build_request,
+            history,
+            today,
+            model,
+            persona,
+            thinking_summary,
+            history_summary,
+            document_context,
+            body.reasoning_effort,
+        )
+    except PromptBudgetError as exc:
+        raise HTTPException(413, str(exc)) from exc
 
     async def stream_response():
         asst_msg_id = body.overwrite_message_id or str(uuid.uuid4())
@@ -474,6 +708,12 @@ async def regenerate_response(chat_id: str, body: RegenerateBody):
                 yield _sse({'type': 'searching', 'query': last_user})
                 search_debug_json, search_evt = await _do_web_search(last_user, history, chat_id, api_messages)
                 yield search_evt
+                try:
+                    fit_prompt_to_budget(api_messages, _prompt_token_budget(model))
+                except PromptBudgetError as exc:
+                    yield _sse({'type': 'error', 'message': str(exc)})
+                    return
+                fit_prompt_to_budget(api_messages, _prompt_token_budget(model))
     
             for attempt in range(2):
                 result = {}
@@ -490,14 +730,19 @@ async def regenerate_response(chat_id: str, body: RegenerateBody):
 
             timing_data = _timing_json(result)
             await _save_assistant(chat_id, asst_msg_id, result["content"], None, model, overwrite=bool(body.overwrite_message_id), duo_side=body.duo_side, search_data=search_debug_json, timing_data=timing_data, persona=persona)
+
+            if result.get("finish_reason") == "length":
+                try:
+                    await summarize_truncated_thinking(
+                        chat_id, model, body.duo_side, result["content"]
+                    )
+                except Exception:
+                    logger.exception("Failed to summarize token-limited thinking for chat %s", chat_id)
             
             done_payload = {'type': 'done', 'asst_msg_id': asst_msg_id, 'finish_reason': result.get('finish_reason')}
             if timing_data:
                 done_payload.update(json.loads(timing_data))
             yield _sse(done_payload)
-            
-            # Spawn background compaction check
-            asyncio.create_task(maybe_compact(chat_id, model, body.duo_side, cfg.get("defaults", {}).get("max_history_messages", 50)))
 
         except asyncio.CancelledError:
             content = result.get("content", "").strip() if result else ""

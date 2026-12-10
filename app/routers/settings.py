@@ -12,7 +12,7 @@ from app.config import (
     provider_api, provider_models, provider_default_model, provider_for_model,
     get_personas, get_common_system_prompt
 )
-from app.llm import get_client
+from app.llm import get_client, provider_create_kwargs
 from app.schemas import UpdateSettingsBody, VerifyKeyBody, WarmupBody
 
 router = APIRouter(prefix="/api")
@@ -41,6 +41,7 @@ async def _ping_model(model: str, provider: str = "nim") -> None:
             messages=[{"role": "user", "content": "hi"}],
             max_tokens=1,
             stream=False,
+            **provider_create_kwargs(provider, model=model),
         )
     except Exception:
         pass
@@ -78,7 +79,9 @@ def get_settings(provider: str = Query("nim"), reveal_key: bool = False):
     placeholder_nim = "nvapi-YOUR_KEY_HERE"
     has_key = bool(key and key != placeholder_nim)
     hint = key[-4:] if has_key else ""
-    temperature = load_config().get("defaults", {}).get("temperature", 0.7)
+    defaults = load_config().get("defaults", {})
+    temperature = defaults.get("temperature", 0.7)
+    experimental = bool(defaults.get("experimental", False))
     return {
         "base_url": api.get("base_url", ""),
         "account_id": api.get("account_id", ""),
@@ -87,6 +90,7 @@ def get_settings(provider: str = Query("nim"), reveal_key: bool = False):
         "key_len": len(key) if has_key else 0,
         "key": key if has_key and reveal_key else "",
         "temperature": temperature,
+        "experimental": experimental,
     }
 
 
@@ -120,6 +124,7 @@ async def verify_key(body: VerifyKeyBody):
             model=verify_model,
             messages=[{"role": "user", "content": "hi"}],
             max_tokens=1,
+            **provider_create_kwargs(body.provider, model=verify_model),
         )
         is_local = "localhost" in body.base_url.lower() or "127.0.0.1" in body.base_url
         msg = "Local endpoint connected." if is_local else "Key is valid!"

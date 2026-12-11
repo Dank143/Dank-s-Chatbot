@@ -73,15 +73,25 @@ def load_config() -> ConfigData:
             _yaml_cloudflare_key = _config_cache.get("api_cloudflare", {}).get("key", "")
             # Rebuild the model index on config reload.
             idx: dict[str, tuple[str, ModelConfig]] = {}
-            for provider in PROVIDERS:
-                configured_models = _config_cache.get(f"models_{provider}", [])
-                for model in configured_models if isinstance(configured_models, list) else []:
+            if bool(_config_cache.get("defaults", {}).get("experimental", False)):
+                exp_models = _config_cache.get("models_experimental", [])
+                for model in exp_models if isinstance(exp_models, list) else []:
                     if not isinstance(model, dict):
                         continue
                     model_entry: ModelConfig = model
                     mid = model_entry.get("id")
                     if mid:
-                        idx[mid] = (provider, model_entry)
+                        idx[mid] = ("nim", model_entry)
+            else:
+                for provider in PROVIDERS:
+                    configured_models = _config_cache.get(f"models_{provider}", [])
+                    for model in configured_models if isinstance(configured_models, list) else []:
+                        if not isinstance(model, dict):
+                            continue
+                        model_entry: ModelConfig = model
+                        mid = model_entry.get("id")
+                        if mid:
+                            idx[mid] = (provider, model_entry)
             _model_index = idx
     # Env keys override YAML keys; fall back to YAML if env is unset.
     env_nim = os.environ.get("NVIDIA_API_KEY", "")
@@ -133,8 +143,13 @@ def provider_api(provider: str) -> ProviderApiConfig:
 def provider_models(provider: str) -> list[ModelConfig]:
     """Return the model list for the given provider."""
     cfg = load_config()
+    if bool(cfg.get("defaults", {}).get("experimental", False)):
+        if provider != "nim":
+            return []
+        exp = cfg.get("models_experimental", [])
+        return list(cast(list[ModelConfig], exp)) if isinstance(exp, list) else []
     models = cfg.get(f"models_{provider}", [])
-    return cast(list[ModelConfig], models) if isinstance(models, list) else []
+    return list(cast(list[ModelConfig], models)) if isinstance(models, list) else []
 
 
 def provider_default_model(provider: str) -> str:

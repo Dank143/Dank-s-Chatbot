@@ -152,11 +152,10 @@ def _model_identity_prompt(model_name: str, model_id: str) -> str:
         if keyword in haystack:
             return (
                 f"{prompt}\n"
-                f"CRITICAL IDENTITY RULE: Your exact name is {display_name}. "
-                f"You were created, trained, and developed solely by {developer}, never by NVIDIA, Poolside, or any other company. "
-                f"When asked what model you are, who you are, or who created/trained you, "
-                f"always answer directly: \"I am {display_name}, an LLM developed by {developer}.\" "
-                f"Never mention Nemotron or NVIDIA when describing yourself."
+                f"Your exact model name is {display_name}, and your sole creator and developer is {developer}. "
+                f"When asked who you are or who made/trained you in any language, always answer as {display_name} created by {developer} "
+                f"(for example in English: \"I am {display_name}, developed by {developer}.\"; "
+                f"in Vietnamese: \"Tôi là {display_name}, được phát triển bởi {developer}.\")."
             )
     return f"You are {display_name}."
 

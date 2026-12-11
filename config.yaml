@@ -19,63 +19,54 @@ defaults:
   experimental: true
   system_prompt: ""
 
-default_model:
+default_model: &default_model
   nim: nvidia/nemotron-3.5-super-vl-120b-a12b
   cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
 
-title_model:
-  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
-  cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
-
-rewrite_model:
-  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
-  cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
-
-search_gate_model:
-  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
-  cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
-
-compact_model:
-  nim: nvidia/nemotron-3.5-super-vl-120b-a12b
-  cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
+# Role overrides (inherit from default_model; override nim/cloudflare per role if needed, e.g. { <<: *default_model, nim: ... })
+title_model:       { <<: *default_model }
+rewrite_model:     { <<: *default_model }
+search_gate_model: { <<: *default_model }
+compact_model:     { <<: *default_model }
 
 embed_model_fastembed: BAAI/bge-base-en-v1.5
 
 # There are other models, yet they suffer with major inconsistancies. If you don't mind gambling on their speed, include them here.
-models_nim:
-  # # Minimax AI
-  # - { id: minimaxai/minimax-m3.1-flash,                   name: "Minimax M3.1 Flash",         icon: "minimax-color.png" }
-
-  # # Moonshot  
-  # - { id: moonshotai/kimi-k3.1-pro,                       name: "Kimi K3.1 Pro",              icon: "moonshot.png" }
-
-  # # NVIDIA
-  # - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Nemotron 3.5 Super",         icon: "nvidia-color.png" }
-  # - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Nemotron 3.5 Bolt",          icon: "nvidia-color.png" }
-  # - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "Nemotron 3.5 Lightning",     icon: "nvidia-color.png" }
-  # - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Nemotron 3 Ultra",           icon: "nvidia-color.png" }
-  # - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Nemotron 3 Nano*",           icon: "nvidia-color.png" }
-
-  # # Poolside
-  # - { id: poolside/laguna-xs-2.1,                         name: "Laguna XS 2.1",              icon: "poolside-color.png" }
-
-  # # StepFun AI
-  # - { id: stepfun-ai/step-5-preview,                      name: "StepFun 5 Preview",          icon: "stepfun-color.png" }
-
-  # # Thinking Machines
-  # - { id: thinkingmachines/inkling-2-mini,                name: "Inkling 2 Mini*" }
-  # - { id: thinkingmachines/inkling-2-small,               name: "Inkling 2 Small*" }
-
-  # # Zhipu AI
-  # - { id: z-ai/glm-5.3-flash,                             name: "GLM 5.3 Flash",              icon: "zai.png" }
-
-  # Experimental
+models_experimental:
   - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "GPT 6 Astra",                icon: "openai.png" }
-  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "GPT 6 Terra",                icon: "openai.png" }
+  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "GPT 6 Luna",                 icon: "openai.png" }
   - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Claude Opus 5",              icon: "claude.png" }
   - { id: poolside/laguna-xs-2.1,                         name: "Claude Sonnet 5",            icon: "claude.png" }  
   - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Gemini 4 Carbon",            icon: "gemini.png" }
   - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Gemini 4 Hydrogen",          icon: "gemini.png" }
+
+
+models_nim:
+  # Minimax AI
+  - { id: minimaxai/minimax-m3.1-flash,                   name: "Minimax M3.1 Flash",         icon: "minimax-color.png" }
+
+  # Moonshot  
+  - { id: moonshotai/kimi-k3.1-pro,                       name: "Kimi K3.1 Pro",              icon: "moonshot.png" }
+
+  # NVIDIA
+  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Nemotron 3.5 Super",         icon: "nvidia-color.png" }
+  - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Nemotron 3.5 Bolt",          icon: "nvidia-color.png" }
+  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "Nemotron 3.5 Lightning",     icon: "nvidia-color.png" }
+  - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Nemotron 3 Ultra",           icon: "nvidia-color.png" }
+  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Nemotron 3 Nano*",           icon: "nvidia-color.png" }
+
+  # Poolside
+  - { id: poolside/laguna-xs-2.1,                         name: "Laguna XS 2.1",              icon: "poolside-color.png" }
+
+  # StepFun AI
+  - { id: stepfun-ai/step-5-preview,                      name: "StepFun 5 Preview",          icon: "stepfun-color.png" }
+
+  # Thinking Machines
+  - { id: thinkingmachines/inkling-2-mini,                name: "Inkling 2 Mini*" }
+  - { id: thinkingmachines/inkling-2-small,               name: "Inkling 2 Small*" }
+
+  # Zhipu AI
+  - { id: z-ai/glm-5.3-flash,                             name: "GLM 5.3 Flash",              icon: "zai.png" }
 
 
 models_cloudflare:

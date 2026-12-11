@@ -56,7 +56,7 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
     const familyLabel = { gpt: 'GPT', claude: 'Claude', gemini: 'Gemini' }[getUsageFamily(modelLabel)] || 'This model';
     body = {
       ...body,
-      credit_exhausted_error: `${familyLabel} usage credit exhausted (100,000/100,000). Quota resets daily at 00:00 UTC. Please select a different provider.`,
+      credit_exhausted_error: `${familyLabel} usage credit exhausted (100,000 / 100,000). Quota resets daily at 00:00 UTC. Please select a different model.`,
     };
   }
   const recordCreditOnce = () => {

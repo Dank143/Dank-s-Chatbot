@@ -1,4 +1,4 @@
-import { state, $, dropdownList, dropdownBackdrop, modelSearch, modelSelectorLbl, modelSelectorBtn, personaSelectorLbl, personaDropdownList, personaDropdownBackdrop, escHtml, setProvider, setReasoningEffort, updateSendBtn, PROVIDERS, getProviderModels, getModelProvider, providerHasKey } from './state.js';
+import { state, $, dropdownList, dropdownBackdrop, modelSearch, modelSelectorLbl, modelSelectorBtn, personaSelectorLbl, personaDropdownList, personaDropdownBackdrop, escHtml, setProvider, setReasoningEffort, isVisionMultiplierModel, updateSendBtn, PROVIDERS, getProviderModels, getModelProvider, providerHasKey } from './state.js';
 import { api } from './api.js';
 
 const PROVIDER_NAMES = {
@@ -188,6 +188,34 @@ function initModelDropdownScrollbar() {
   track.addEventListener('pointercancel', stopDragging);
 }
 
+function hideModelHoverCard() {
+  const card = $('modelHoverCard');
+  if (card) card.style.display = 'none';
+}
+
+function showModelHoverCard(model, itemEl) {
+  if (!state.experimental) return;
+  const card = $('modelHoverCard');
+  const dropdown = $('modelDropdown');
+  if (!card || !dropdown) return;
+
+  const heavy = isVisionMultiplierModel(model.name || model.id);
+  const iconSvg = heavy
+    ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>'
+    : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
+
+  card.innerHTML = `
+    <div class="model-hover-tier ${heavy ? 'heavy' : 'light'}">${iconSvg}<span>${heavy ? 'Heavy · Vision' : 'Lightweight · Fast'}</span></div>
+    <div class="model-hover-rate">${heavy ? '2.0× quota' : '1.0× quota'}</div>
+    <div class="model-hover-desc">${heavy ? 'Multimodal (text + image)' : 'Fast everyday tasks'}</div>
+  `;
+  card.style.display = 'flex';
+  const dropdownRect = dropdown.getBoundingClientRect();
+  const itemRect = itemEl.getBoundingClientRect();
+  card.classList.toggle('opens-left', dropdownRect.right + card.offsetWidth + 16 > window.innerWidth);
+  card.style.top = `${itemRect.bottom - dropdownRect.top - card.offsetHeight}px`;
+}
+
 export function renderDropdownList(models) {
   const frag = document.createDocumentFragment();
   models.forEach(m => {
@@ -199,11 +227,17 @@ export function renderDropdownList(models) {
       ${badgeHtml(m.id, 18)}
       <span class="model-dropup-item-name">${escHtml(m.name)}</span>
     `;
+    item.addEventListener('pointerenter', () => showModelHoverCard(m, item));
     item.addEventListener('click', () => selectModel(m.id));
     frag.appendChild(item);
   });
+  if (!dropdownList.dataset.hoverBound) {
+    dropdownList.dataset.hoverBound = '1';
+    dropdownList.addEventListener('pointerleave', hideModelHoverCard);
+  }
   dropdownList.innerHTML = '';
   dropdownList.appendChild(frag);
+  hideModelHoverCard();
   updateModelDropdownScrollbar();
 }
 
@@ -289,6 +323,7 @@ export function updateProviderSelect(prov) {
 }
 
 export function closeDropdown() {
+  hideModelHoverCard();
   dropdownBackdrop.style.display = 'none';
   document.getElementById('modelDropdown').style.display = 'none';
   state._pickingSlot = 'left';
@@ -531,6 +566,8 @@ export async function loadModels() {
   let initialProvider = state.provider;
   if (!hasNim && !hasCloudflare) {
     initialProvider = null;
+  } else if (experimental && hasNim) {
+    initialProvider = 'nim';
   } else if (!providerHasKey(initialProvider)) {
     initialProvider = PROVIDERS.find(providerHasKey);
   }

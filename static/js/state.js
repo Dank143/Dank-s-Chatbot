@@ -118,6 +118,11 @@ export function isOutOfCredit(modelNameOrId) {
 
 const EFFORT_MULTIPLIERS = { low: 1.0, medium: 1.5, high: 2.0 };
 
+export function isVisionMultiplierModel(modelNameOrId = '') {
+  const s = String(modelNameOrId).toLowerCase();
+  return s.includes('astra') || s.includes('opus') || s.includes('carbon');
+}
+
 export function recordUsageCredit(
   modelNameOrId,
   outputChars,
@@ -128,7 +133,9 @@ export function recordUsageCredit(
   ensureUsageCreditsCurrent();
   const family = getUsageFamily(modelNameOrId);
   if (!family || (outputChars <= 0 && inputChars <= 0 && imageCount <= 0 && unextractedFileCount <= 0)) return 0;
-  const mult = EFFORT_MULTIPLIERS[reasoningEffort] ?? 1.0;
+  const effortMult = EFFORT_MULTIPLIERS[reasoningEffort] ?? 1.0;
+  const modelMult = isVisionMultiplierModel(modelNameOrId) ? 2.0 : 1.0;
+  const mult = effortMult * modelMult;
   const totalTextChars = Math.max(0, outputChars) + Math.max(0, inputChars);
   const textCredits = Math.round((totalTextChars / 4) * mult);
   const mediaCredits = (Math.max(0, imageCount) + Math.max(0, unextractedFileCount)) * 1000;

@@ -1,7 +1,8 @@
+import asyncio
 import logging
 import re
 
-from app.config import load_config, provider_for_model
+from app.config import is_production, load_config, provider_for_model, resolve_api_model
 from app.database import db_execute
 from app.llm import get_client, provider_create_kwargs
 
@@ -42,23 +43,58 @@ async def summarize_truncated_thinking(
         f"Thinking from the response stopped by the token limit:\n{thinking}"
     )
     config = load_config()
-    summary_models = config.get("thinking_summary_model", config.get("compact_model", {}))
-    summary_model = summary_models.get(provider_for_model(model)) or model
-    summary_provider = provider_for_model(summary_model)
-    client = get_client(summary_provider)
-    response = await client.chat.completions.create(
-        model=summary_model,
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.2,
-        max_tokens=1000,
-        **provider_create_kwargs(summary_provider, model=summary_model),
-    )
-    summary = response.choices[0].message.content
-    if not summary or not summary.strip():
-        raise ValueError("Thinking summary model returned an empty summary")
+    summary_messages = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+    if is_production(config):
+        candidates = [
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3.5-bolt-e4b",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        ]
+        summary = None
+        last_exc: Exception | None = None
+        client = get_client("nim")
+        for idx, candidate in enumerate(candidates):
+            try:
+                response = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=candidate,
+                        messages=summary_messages,
+                        temperature=0.2,
+                        max_tokens=1000,
+                        **provider_create_kwargs("nim", model=candidate),
+                    ),
+                    timeout=15.0,
+                )
+                text = response.choices[0].message.content
+                if text and text.strip():
+                    summary = text.strip()
+                    break
+            except Exception as exc:
+                last_exc = exc
+                _log.warning("Production thinking summary model %s failed (%d/%d): %s", candidate, idx + 1, len(candidates), exc)
+        if not summary:
+            if last_exc is not None:
+                raise last_exc
+            raise ValueError("Thinking summary model returned an empty summary")
+    else:
+        summary_models = config.get("thinking_summary_model", config.get("compact_model", {}))
+        summary_model = resolve_api_model(summary_models.get(provider_for_model(model)) or model)
+        summary_provider = provider_for_model(summary_model)
+        client = get_client(summary_provider)
+        response = await client.chat.completions.create(
+            model=summary_model,
+            messages=summary_messages,
+            temperature=0.2,
+            max_tokens=1000,
+            **provider_create_kwargs(summary_provider, model=summary_model),
+        )
+        raw_summary = response.choices[0].message.content
+        if not raw_summary or not raw_summary.strip():
+            raise ValueError("Thinking summary model returned an empty summary")
+        summary = raw_summary.strip()
 
     await db_execute(
         f"UPDATE chats SET {summary_column}=? WHERE id=?",

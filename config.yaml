@@ -1,3 +1,5 @@
+# ── API Providers ──
+# Env vars (NVIDIA_API_KEY, CLOUDFLARE_API_KEY, CLOUDFLARE_ACCOUNT_ID) override the YAML values below when set
 api_nim:
   base_url: https://integrate.api.nvidia.com/v1
   key: ""
@@ -6,54 +8,127 @@ api_cloudflare:
   base_url: https://api.cloudflare.com/client/v4/accounts/bbfd16b81a96771b6822c4df3f71cfaa/ai/v1
   key: ""
 
-defaults:
-  max_tokens: 12000
-  context_window_tokens: 24000
-  context_safety_tokens: 1000
-  recent_history_messages: 40
-  document_chunk_chars: 2500
-  document_chunk_overlap_chars: 250
-  document_retrieval_tokens: 2500
-  max_search_urls: 5
-  temperature: 0.5
-  experimental: true
-  system_prompt: ""
 
+# ── MCP (Model Context Protocol) Tools ──
+# Servers start with the app; uv/uvx run via the app's own Python environment
+mcp:
+  enabled: true
+  user_email: "${USER_EMAIL}"
+  default_on: true                # false = tools only when request sets use_tools: true
+  web_search_tool: true           # expose web search as an MCP-style tool
+  max_rounds: 4                   # max tool-call iterations per turn
+  tool_timeout_seconds: 60        # per-tool execution timeout
+  startup_timeout_seconds: 90     # max wait for MCP server startup
+  # Only these model IDs receive tool schemas
+  tool_models:
+    - nvidia/nemotron-3.5-super-vl-120b-a12b
+    - nvidia/nemotron-3.5-lightning-30b-a3b
+    - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    - minimaxai/minimax-m3.1-flash
+    - poolside/laguna-xs-2.1
+  servers:
+    google:
+      command: uvx
+      args: [workspace-mcp, --permissions, "gmail:full", "calendar:full", "drive:full"]
+      allow_tools:
+        - start_google_auth
+        - search_gmail_messages
+        - get_gmail_message_content
+        - get_gmail_messages_content_batch
+        - get_gmail_thread_content
+        - get_gmail_attachment_content
+        - send_gmail_message
+        - draft_gmail_message
+        - modify_gmail_message_labels
+        - list_calendars
+        - get_events
+        - manage_event
+        - search_drive_files
+        - list_drive_items
+        - get_drive_file_content
+        - get_drive_shareable_link
+        - create_drive_file
+        - create_drive_folder
+        - update_drive_file
+        - copy_drive_file
+      confirm_tools:
+        - send_gmail_message
+        - draft_gmail_message
+        - modify_gmail_message_labels
+        - manage_event
+        - create_drive_file
+        - create_drive_folder
+        - update_drive_file
+        - copy_drive_file
+      env:
+        GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID}"
+        GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET}"
+        OAUTHLIB_INSECURE_TRANSPORT: "1"
+
+
+# ── Defaults & Context Budget ──
+defaults:
+  max_tokens: 12000                     # max output tokens per completion
+  context_window_tokens: 64000          # total prompt budget before history compaction
+  context_safety_tokens: 1000           # token buffer reserved for formatting/overhead
+  recent_history_messages: 40           # verbatim recent messages kept before summarizing
+  document_chunk_chars: 2500            # chunk size for uploaded document indexing
+  document_chunk_overlap_chars: 250
+  document_retrieval_tokens: 10000
+  max_search_urls: 5                    
+  temperature: 0.5
+  production: false
+  system_prompt: ""                     
+
+# ── Model Routing & Embeddings ──
 default_model: &default_model
   nim: nvidia/nemotron-3.5-super-vl-120b-a12b
   cloudflare: "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
 
-# Role overrides (inherit from default_model; override nim/cloudflare per role if needed, e.g. { <<: *default_model, nim: ... })
+# Role overrides (inherit from default_model; override per role when production: false)
 title_model:       { <<: *default_model }
 rewrite_model:     { <<: *default_model }
 search_gate_model: { <<: *default_model }
 compact_model:     { <<: *default_model }
 
+# Local FastEmbed model for document/search vector similarity
 embed_model_fastembed: BAAI/bge-base-en-v1.5
 
-# There are other models, yet they suffer with major inconsistancies. If you don't mind gambling on their speed, include them here.
-models_experimental:
-  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "GPT 6 Astra",                icon: "openai.png" }
-  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "GPT 6 Luna",                 icon: "openai.png" }
-  - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Claude Opus 5",              icon: "claude.png" }
-  - { id: poolside/laguna-xs-2.1,                         name: "Claude Sonnet 5",            icon: "claude.png" }  
-  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Gemini 4 Carbon",            icon: "gemini.png" }
-  - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Gemini 4 Hydrogen",          icon: "gemini.png" }
+
+# ── Production Models (active when defaults.production is true) ──
+# Curated tiered list (flagship / balanced / lightweight)
+models_production:
+  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "GPT 6 Astra",         icon: "openai.png",    tier: flagship }
+  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "GPT 6 Sol",           icon: "openai.png",    tier: balanced }
+  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "GPT 6 Luna",          icon: "openai.png",    tier: lightweight }
+
+  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Claude Opus 5",       icon: "claude.png",    tier: flagship }
+  - { id: minimaxai/minimax-m3.1-flash,                   name: "Claude Sonnet 5",     icon: "claude.png",    tier: balanced }
+  - { id: poolside/laguna-xs-2.1,                         name: "Claude Haiku 5",      icon: "claude.png",    tier: lightweight }
+
+  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Gemini 4 Neon",       icon: "gemini.png",    tier: flagship }
+  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Gemini 4 Carbon",     icon: "gemini.png",    tier: balanced }
+  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "Gemini 4 Hydrogen",   icon: "gemini.png",    tier: lightweight }
+
+  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Nemotron 3 Ultra",    icon: "nvidia.png",    tier: flagship }
+  - { id: minimaxai/minimax-m3.1-flash,                   name: "Nemotron 3 Super",    icon: "nvidia.png",    tier: balanced }
+  - { id: poolside/laguna-xs-2.1,                         name: "Nemotron 3 Nano",     icon: "nvidia.png",    tier: lightweight }
 
 
+# ── Provider Models (active when defaults.production is false) ──
 models_nim:
   # Minimax AI
-  - { id: minimaxai/minimax-m3.1-flash,                   name: "Minimax M3.1 Flash",         icon: "minimax-color.png" }
+  - { id: minimaxai/minimax-m3.1-flash,                   name: "Minimax M3.1 Flash",         icon: "minimax-color.png"}
 
   # Moonshot  
   - { id: moonshotai/kimi-k3.1-pro,                       name: "Kimi K3.1 Pro",              icon: "moonshot.png" }
 
   # NVIDIA
-  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Nemotron 3.5 Super",         icon: "nvidia-color.png" }
-  - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Nemotron 3.5 Bolt",          icon: "nvidia-color.png" }
-  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "Nemotron 3.5 Lightning",     icon: "nvidia-color.png" }
-  - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Nemotron 3 Ultra",           icon: "nvidia-color.png" }
-  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Nemotron 3 Nano*",           icon: "nvidia-color.png" }
+  - { id: nvidia/nemotron-3.5-super-vl-120b-a12b,         name: "Nemotron 3.5 Super",         icon: "nvidia.png" }
+  - { id: nvidia/nemotron-3.5-bolt-e4b,                   name: "Nemotron 3.5 Bolt",          icon: "nvidia.png" }
+  - { id: nvidia/nemotron-3.5-lightning-30b-a3b,          name: "Nemotron 3.5 Lightning",     icon: "nvidia.png" }
+  - { id: nvidia/nemotron-3-ultra-550b-a55b,              name: "Nemotron 3 Ultra",           icon: "nvidia.png" }
+  - { id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,  name: "Nemotron 3 Nano*",           icon: "nvidia.png" }
 
   # Poolside
   - { id: poolside/laguna-xs-2.1,                         name: "Laguna XS 2.1",              icon: "poolside-color.png" }
@@ -62,12 +137,11 @@ models_nim:
   - { id: stepfun-ai/step-5-preview,                      name: "StepFun 5 Preview",          icon: "stepfun-color.png" }
 
   # Thinking Machines
-  - { id: thinkingmachines/inkling-2-mini,                name: "Inkling 2 Mini*" }
-  - { id: thinkingmachines/inkling-2-small,               name: "Inkling 2 Small*" }
+  - { id: thinkingmachines/inkling-2-mini,                name: "Inkling 2 Mini*",            icon: "groq.png"}
+  - { id: thinkingmachines/inkling-2-small,               name: "Inkling 2 Small*",           icon: "groq.png"}
 
   # Zhipu AI
-  - { id: z-ai/glm-5.3-flash,                             name: "GLM 5.3 Flash",              icon: "zai.png" }
-
+  - { id: z-ai/glm-5.3-flash,                             name: "GLM 5.3 Flash",                    icon: "zai.png" }
 
 models_cloudflare:
   # Google
@@ -89,9 +163,7 @@ models_cloudflare:
   - { id: "@cf/zai-org/glm-4.7-flash",                    name: "GLM 4.7 Flash",         icon: "zai.png" }
 
 
-# ==============================================================================
-# Legacy: Ollama Cloud (disabled — no longer free)
-# ==============================================================================
+# ── Legacy: Ollama Cloud (disabled — no longer free) ──
 # api_ollama:
 #   base_url: https://ollama.com/v1
 #   key: ""

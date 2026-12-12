@@ -3,18 +3,18 @@ import {
   messagesEl, welcomeEl, inputAreaEl, messageInput,
   chatTitleDisplay, renameBtn,
   starredList, recentList, starredLabel, recentsLabel, sidebar,
-  escHtml, autoResize, updateSendBtn, setWebSearch,
-  beginStreaming, endStreaming, setProvider,
+  escHtml, autoResize, updateSendBtn, setWebSearch, setAiSearchGate, setThinkMode,
+  beginStreaming, endStreaming, setProvider, scrollToBottom,
   downloadBtn, topStarBtn,
   duoToggleBtn, duoModelSelectorBtn, duoModelSep,
   collapsedStarList, collapsedRecentList,
   PROVIDERS, getModelProvider, getProviderDefaultModel, providerHasKey,
-  applyUsageCreditCheat,
+  applyUsageCreditCheat, pushPromptHistory, seedPromptHistoryFromMessages, resetPromptHistoryNav,
 } from './state.js';
 import { api } from './api.js';
-import { clearPendingFiles } from './files.js';
-import { updateModelLabel, updateDuoModelLabel, updatePersonaLabel } from './models.js?v=1.3';
-import { appendMessage, injectRetryDuoButton, streamNewMessage } from './messages.js';
+import { clearPendingFiles, _docStore } from './files.js';
+import { updateModelLabel, updateDuoModelLabel, updatePersonaLabel, findModelById } from './models.js';
+import { appendMessage, injectRetryDuoButton, streamNewMessage, extractThink } from './messages.js';
 
 const GREETINGS = [
   'Hello there!', "What's up?", 'Greetings!', 'Good to see you!',
@@ -307,16 +307,22 @@ export async function openChat(chatId) {
   }
   state.activeChatId = chatId;
   setWebSearch(localStorage.getItem(`webSearch_${chatId}`) === '1');
+  setAiSearchGate(localStorage.getItem(`aiSearchGate_${chatId}`) !== '0');
+  setThinkMode(localStorage.getItem(`thinkMode_${chatId}`) === '1', false);
   clearPendingFiles();
+  _docStore.clear();
   renderSidebar();
 
   const chat = await api(`/chats/${chatId}`);
+  resetPromptHistoryNav();
+  seedPromptHistoryFromMessages(chat.messages);
 
   let targetModel = chat.model || state.defaultModel;
   const availableProviders = PROVIDERS.filter(providerHasKey);
   const modelProvider = getModelProvider(targetModel);
   if (modelProvider && availableProviders.includes(modelProvider)) {
     setProvider(modelProvider);
+    targetModel = findModelById(targetModel)?.id || targetModel;
   } else if (availableProviders.length) {
     setProvider(availableProviders[0]);
     targetModel = state.defaultModel;
@@ -339,6 +345,7 @@ export async function openChat(chatId) {
   messagesEl.style.display = 'block';
   inputAreaEl.style.display = 'flex';
   messagesEl.innerHTML = '';
+  _docStore.clear();
 
   state.duoMode = chat.duo_mode === 1;
   document.querySelector('.main').classList.toggle('duo-mode', state.duoMode);
@@ -348,13 +355,14 @@ export async function openChat(chatId) {
   let lastModel1 = chat.model || null;
   let lastModel2 = chat.model2 || null;
 
+  const frag = document.createDocumentFragment();
   let i = 0;
   while (i < chat.messages.length) {
     const msg = chat.messages[i];
     if (msg.role === 'assistant' && i + 1 < chat.messages.length && chat.messages[i+1].role === 'assistant' && msg.duo_side !== chat.messages[i+1].duo_side) {
       const row = document.createElement('div');
       row.className = 'duo-message-row';
-      messagesEl.appendChild(row);
+      frag.appendChild(row);
       
       let leftMsg = msg;
       let rightMsg = chat.messages[i+1];
@@ -384,7 +392,7 @@ export async function openChat(chatId) {
       if (isOrphanedDuo) {
         const row = document.createElement('div');
         row.className = 'duo-message-row';
-        messagesEl.appendChild(row);
+        frag.appendChild(row);
 
         const placeholder = { role: 'assistant', content: '_Generation interrupted or failed_', model: state.selectedModel, duo_side: msg.duo_side === 0 ? 1 : 0 };
         const leftMsg = msg.duo_side === 0 ? msg : placeholder;
@@ -397,7 +405,7 @@ export async function openChat(chatId) {
         injectRetryDuoButton(row);
 
         // Retroactively mark the preceding user prompt as duo so it gets centered properly
-        const userWrappers = messagesEl.querySelectorAll('.message-wrapper.user');
+        const userWrappers = frag.querySelectorAll('.message-wrapper.user');
         const lastUserWrapper = userWrappers[userWrappers.length - 1];
         if (lastUserWrapper) lastUserWrapper.classList.add('duo');
 
@@ -422,14 +430,16 @@ export async function openChat(chatId) {
         isDuo = true;
       }
       
-      const wrapper = appendMessage(msg);
+      const wrapper = appendMessage(msg, false, frag);
       if (isDuo) wrapper.classList.add('duo');
       i++;
       continue;
     }
-    appendMessage(msg);
+    appendMessage(msg, false, frag);
     i++;
   }
+  messagesEl.appendChild(frag);
+  scrollToBottom();
 
   // Restore the models in the UI selectors from the last conversation turn.
   // Also sync state.provider so the picker opens on the correct NIM/Cloudflare tab.
@@ -465,11 +475,14 @@ export async function createNewChat() {
   });
   state.chats.unshift(chat);
   if (state.webSearch) localStorage.setItem(`webSearch_${chat.id}`, '1');
+  localStorage.setItem(`aiSearchGate_${chat.id}`, state.aiSearchGate ? '1' : '0');
+  if (state.thinkMode) localStorage.setItem(`thinkMode_${chat.id}`, '1');
   await openChat(chat.id);
 }
 
 export function showWelcome() {
   state.activeChatId = null;
+  resetPromptHistoryNav();
   
   const provider = PROVIDERS.find(providerHasKey);
   if (provider) setProvider(provider);
@@ -482,7 +495,10 @@ export function showWelcome() {
   duoToggleBtn.classList.remove('active');
   
   setWebSearch(false);
+  setAiSearchGate(true);
+  setThinkMode(false, false);
   clearPendingFiles();
+  _docStore.clear();
   updateModelLabel();
   state.selectedPersona = state.defaultPersona;
   updatePersonaLabel();
@@ -502,7 +518,7 @@ export function showWelcome() {
 export async function sendMessage() {
   const content = messageInput.value.trim();
   const images = state.pendingFiles.filter(f => f.kind === 'image').map(f => ({ name: f.name, dataUrl: f.dataUrl }));
-  const documents = state.pendingFiles.filter(f => f.kind === 'document').map(f => ({ name: f.name, text: f.text }));
+  const documents = state.pendingFiles.filter(f => f.kind === 'document').map(f => ({ name: f.name, text: f.text, fileId: f.fileId || null }));
   if ((!content && images.length === 0 && documents.length === 0) || state.streaming) return;
 
   if (images.length === 0 && documents.length === 0) {
@@ -524,9 +540,11 @@ export async function sendMessage() {
     await createNewChat();
   }
 
+  pushPromptHistory(content);
   messageInput.value = '';
   autoResize();
   clearPendingFiles();
+  _docStore.clear();
   beginStreaming();
 
   await streamNewMessage(content, images, documents);
@@ -677,21 +695,13 @@ export async function downloadChat(targetId) {
         const sideLabel = chat.duo_mode ? ` (Side ${msg.duo_side + 1})` : '';
         md += `## 🤖 ${modelName}${sideLabel}\n\n`;
         
-        let content = msg.content;
-        const thinkMatch = content.match(/^<think>([\s\S]*?)<\/think>\n?/);
-        if (thinkMatch) {
-          const thinkText = thinkMatch[1].trim();
-          const visible = content.slice(thinkMatch[0].length).trim();
-          
-          if (thinkText) {
-            md += '> **Thinking Process:**\n';
-            md += '> ' + thinkText.replace(/\n/g, '\n> ') + '\n\n';
-          }
-          if (visible) {
-            md += visible + '\n\n';
-          }
-        } else {
-          md += content + '\n\n';
+        const { think: thinkText, visible } = extractThink(msg.content);
+        if (thinkText) {
+          md += '> **Thinking Process:**\n';
+          md += '> ' + thinkText.replace(/\n/g, '\n> ') + '\n\n';
+        }
+        if (visible) {
+          md += visible + '\n\n';
         }
       }
       md += '---\n\n';

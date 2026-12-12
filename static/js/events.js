@@ -2,21 +2,24 @@ import {
   state, $,
   messagesEl, inputAreaEl, messageInput, renameBtn, downloadBtn, topStarBtn, chatTitleDisplay,
   dropdownBackdrop, personaDropdownBackdrop, personaSelectorBtn, modelSearch, lightbox, lightboxImg,
-  autoResize, updateSendBtn, setWebSearch, setAiSearchGate, setProvider, scrollToBottom,
+  autoResize, updateSendBtn, setWebSearch, setAiSearchGate, setThinkMode, setThinkBannerVisible, setProvider, scrollToBottom,
   collapsedNewChatBtn, collapsedStarBtn, collapsedRecentBtn,
-  duoToggleBtn, duoModelSelectorBtn, PROVIDER_UI_CONFIG, getProviderModels
+  duoToggleBtn, duoModelSelectorBtn, PROVIDER_UI_CONFIG, getProviderModels,
+  resetPromptHistoryNav,
 } from './state.js';
 import { api } from './api.js';
-import { openDropdown, closeDropdown, renderDropdownList, updateModelLabel, openPersonaDropdown, closePersonaDropdown } from './models.js?v=1.3';
+import { openDropdown, closeDropdown, renderDropdownList, updateModelLabel, openPersonaDropdown, closePersonaDropdown } from './models.js';
 import {
   readFileAsDataUrl, readFileAsText, isImageFile, isTextFile,
-  renderPendingFiles, openDocViewer, closeDocViewer, _docStore,
+  renderPendingFiles, openDocViewer, closeDocViewer, _docStore, adjustUploadingCount,
 } from './files.js';
-import { openSettings, closeSettings, saveSettings, updateTempSlider, setKeyStatus, refreshApiKeyWarning } from './settings.js?v=1.1';
+import { openUploadsManager, closeUploadsManager } from './uploads.js';
+import { openSettings, closeSettings, saveSettings, updateTempSlider, setKeyStatus, refreshApiKeyWarning } from './settings.js';
 import { toggleTheme } from './theme.js';
 import {
   sendMessage, showWelcome, loadChats, startInlineRename, toggleSidebar, toggleDuo, confirmDialog, downloadChat, closeContextMenu
 } from './chat.js';
+import { copyCode, copyMessage, editMessage, retryMessage, retryDuoMessage, downloadCode } from './messages.js';
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_PENDING_FILES = 10;
@@ -36,57 +39,175 @@ function closeLightbox() {
 }
 
 async function addPendingFiles(files) {
-  for (const file of files) {
-    if (state.pendingFiles.length >= MAX_PENDING_FILES) break;
-    if (file.size > MAX_ATTACHMENT_BYTES) {
-      alert(`"${file.name}" exceeds the 25 MB limit.`);
-      continue;
-    }
+  if (!files || files.length === 0) return;
+  const available = Math.max(0, MAX_PENDING_FILES - state.pendingFiles.length);
+  const batch = Array.from(files).slice(0, available);
+  if (batch.length === 0) return;
 
-    if (isImageFile(file)) {
-      const dataUrl = await readFileAsDataUrl(file);
-      state.pendingFiles.push({ kind: 'image', name: file.name || 'pasted-image', dataUrl });
-      continue;
-    }
+  adjustUploadingCount(batch.length);
+  renderPendingFiles();
 
-    let text;
-    if (isTextFile(file)) {
-      text = await readFileAsText(file);
-    } else {
-      const form = new FormData();
-      form.append('file', file);
-      try {
-        const res = await fetch('/api/extract-text', { method: 'POST', body: form });
-        if (!res.ok) {
-          const error = await res.json();
-          alert(`Could not read "${file.name}": ${error.detail}`);
-          continue;
-        }
-        ({ text } = await res.json());
-      } catch {
-        alert(`Could not read "${file.name}"`);
+  for (const file of batch) {
+    try {
+      if (state.pendingFiles.length >= MAX_PENDING_FILES) continue;
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        alert(`"${file.name}" exceeds the 25 MB limit.`);
         continue;
       }
+
+      if (isImageFile(file)) {
+        const dataUrl = await readFileAsDataUrl(file);
+        state.pendingFiles.push({ kind: 'image', name: file.name || 'pasted-image', dataUrl });
+        continue;
+      }
+
+      let text;
+      let fileId = null;
+      if (isTextFile(file)) {
+        text = await readFileAsText(file);
+      } else {
+        const form = new FormData();
+        form.append('file', file);
+        try {
+          const res = await fetch('/api/extract-text', { method: 'POST', body: form });
+          if (!res.ok) {
+            const error = await res.json();
+            alert(`Could not read "${file.name}": ${error.detail}`);
+            continue;
+          }
+          ({ text, fileId } = await res.json());
+        } catch {
+          alert(`Could not read "${file.name}"`);
+          continue;
+        }
+      }
+      state.pendingFiles.push({ kind: 'document', name: file.name, text, fileId, rawFile: file });
+    } finally {
+      adjustUploadingCount(-1);
+      renderPendingFiles();
     }
-    state.pendingFiles.push({ kind: 'document', name: file.name, text });
   }
-  renderPendingFiles();
+}
+
+function setMessageInputValue(nextVal, cursorStart, cursorEnd = cursorStart) {
+  messageInput.value = nextVal;
+  messageInput.setSelectionRange(cursorStart, cursorEnd);
+  autoResize();
+  updateSendBtn();
+}
+
+const LIST_INDENT = '  ';
+
+/** Auto-indent when starting a numbered (`1. `) or bullet (`- `) list at line start. */
+function handleListAutoIndent(e) {
+  const val = messageInput.value;
+  const start = messageInput.selectionStart;
+  const end = messageInput.selectionEnd;
+  if (start !== end) return false;
+
+  const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+  const lineBefore = val.slice(lineStart, start);
+  if (!/^(\d+\.|[-*])$/.test(lineBefore)) return false;
+
+  e.preventDefault();
+  const inserted = `${LIST_INDENT}${lineBefore} `;
+  setMessageInputValue(val.slice(0, lineStart) + inserted + val.slice(end), lineStart + inserted.length);
+  return true;
+}
+
+/** Continue or exit numbered (`1. `) and bullet (`- `) lists on Enter / Shift+Enter. */
+function handleListContinuation(e) {
+  const val = messageInput.value;
+  const start = messageInput.selectionStart;
+  const end = messageInput.selectionEnd;
+  const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+  const lineBefore = val.slice(lineStart, start);
+  const nextNl = val.indexOf('\n', end);
+  const lineEnd = nextNl === -1 ? val.length : nextNl;
+  const fullLine = val.slice(lineStart, lineEnd);
+
+  const numMatch = lineBefore.match(/^(\s*)(\d+)\.\s(.*)$/);
+  const bulletMatch = !numMatch && lineBefore.match(/^(\s*)([-*•])\s(.*)$/);
+  if (!numMatch && !bulletMatch) return false;
+
+  e.preventDefault();
+  const indent = (numMatch || bulletMatch)[1];
+  const marker = numMatch ? `${numMatch[2]}.` : bulletMatch[2];
+
+  if (fullLine.trim() === marker) {
+    setMessageInputValue(val.slice(0, lineStart) + val.slice(lineEnd), lineStart);
+    return true;
+  }
+
+  const nextPrefix = numMatch
+    ? `\n${indent}${parseInt(numMatch[2], 10) + 1}. `
+    : `\n${indent}${bulletMatch[2]} `;
+  setMessageInputValue(val.slice(0, start) + nextPrefix + val.slice(end), start + nextPrefix.length);
+  return true;
+}
+
+/** Navigate previously sent prompts with ArrowUp/ArrowDown at the top/bottom edge. */
+function handlePromptHistoryNav(e) {
+  if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return false;
+  const history = state.promptHistory;
+  if (!history.length) return false;
+
+  const val = messageInput.value;
+  const start = messageInput.selectionStart;
+  const end = messageInput.selectionEnd;
+
+  if (e.key === 'ArrowUp') {
+    if (val.lastIndexOf('\n', start - 1) !== -1) return false;
+    e.preventDefault();
+    if (state.promptHistoryIndex === -1) {
+      state.promptHistoryDraft = val;
+      state.promptHistoryIndex = history.length - 1;
+    } else if (state.promptHistoryIndex > 0) {
+      state.promptHistoryIndex -= 1;
+    }
+    const nextVal = history[state.promptHistoryIndex];
+    setMessageInputValue(nextVal, nextVal.length);
+    return true;
+  }
+
+  if (e.key === 'ArrowDown') {
+    if (state.promptHistoryIndex === -1 || val.indexOf('\n', end) !== -1) return false;
+    e.preventDefault();
+    let nextVal;
+    if (state.promptHistoryIndex < history.length - 1) {
+      state.promptHistoryIndex += 1;
+      nextVal = history[state.promptHistoryIndex];
+    } else {
+      nextVal = state.promptHistoryDraft;
+      resetPromptHistoryNav();
+    }
+    setMessageInputValue(nextVal, nextVal.length);
+    return true;
+  }
+
+  return false;
 }
 
 export function setupEventListeners() {
+  let roRaf = null;
   const ro = new ResizeObserver(() => {
-    if (inputAreaEl.style.display !== 'none') {
-      const pad = (inputAreaEl.offsetHeight + 16) + 'px';
-      const wasAtBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 20;
-      messagesEl.style.setProperty('--messages-pad-bottom', pad);
-      if (wasAtBottom) scrollToBottom();
-    } else {
-      messagesEl.style.setProperty('--messages-pad-bottom', '28px');
-    }
+    if (roRaf) return;
+    roRaf = requestAnimationFrame(() => {
+      roRaf = null;
+      if (inputAreaEl.style.display !== 'none') {
+        const pad = (inputAreaEl.offsetHeight + 16) + 'px';
+        const wasAtBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 20;
+        messagesEl.style.setProperty('--messages-pad-bottom', pad);
+        if (wasAtBottom) scrollToBottom();
+      } else {
+        messagesEl.style.setProperty('--messages-pad-bottom', '28px');
+      }
+    });
   });
   ro.observe(inputAreaEl);
 
   setAiSearchGate(state.aiSearchGate);
+  setThinkMode(state.thinkMode, false);
 
   $('newChatBtn').addEventListener('click', showWelcome);
 
@@ -98,6 +219,27 @@ export function setupEventListeners() {
   });
   $('aiSearchToggle').addEventListener('click', () => {
     setAiSearchGate(!state.aiSearchGate);
+    if (state.activeChatId) {
+      localStorage.setItem(`aiSearchGate_${state.activeChatId}`, state.aiSearchGate ? '1' : '0');
+    }
+  });
+  $('thinkModeToggle').addEventListener('click', () => {
+    setThinkMode(!state.thinkMode);
+    if (state.activeChatId) {
+      localStorage.setItem(`thinkMode_${state.activeChatId}`, state.thinkMode ? '1' : '0');
+    }
+  });
+  const thinkBadge = $('thinkModeTopBadge');
+  let _thinkHoverTimer = null;
+  thinkBadge?.addEventListener('mouseenter', () => {
+    clearTimeout(_thinkHoverTimer);
+    _thinkHoverTimer = setTimeout(() => {
+      if (state.thinkMode) setThinkBannerVisible(true);
+    }, 500);
+  });
+  thinkBadge?.addEventListener('mouseleave', () => {
+    clearTimeout(_thinkHoverTimer);
+    setThinkBannerVisible(false);
   });
   $('sidebarToggle').addEventListener('click', toggleSidebar);
   $('collapsedSidebarToggle').addEventListener('click', toggleSidebar);
@@ -202,20 +344,48 @@ export function setupEventListeners() {
   });
 
   messagesEl.addEventListener('click', (e) => {
+    const actionBtn = e.target.closest('[data-action]');
+    if (actionBtn) {
+      const action = actionBtn.dataset.action;
+      if (action === 'copy-code') return copyCode(actionBtn);
+      if (action === 'download-code') return downloadCode(actionBtn);
+      if (action === 'copy-msg') return copyMessage(actionBtn);
+      if (action === 'edit-msg') return editMessage(actionBtn);
+      if (action === 'retry-msg') return retryMessage(actionBtn);
+      if (action === 'retry-duo') return retryDuoMessage(actionBtn);
+    }
     if (e.target.classList.contains('msg-image')) { openLightbox(e.target.src); return; }
     const chip = e.target.closest('.msg-doc-chip[data-doc-key]');
     if (chip) {
       const entry = _docStore.get(+chip.dataset.docKey);
-      if (entry) openDocViewer(entry.name, entry.text);
+      if (entry) openDocViewer(entry.name, entry.text, entry);
     }
   });
 
   lightbox.addEventListener('click', closeLightbox);
   $('docViewerBackdrop').addEventListener('click', (e) => { if (e.target === $('docViewerBackdrop')) closeDocViewer(); });
   $('docViewerClose').addEventListener('click', closeDocViewer);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeLightbox(); closeDocViewer(); } });
+  $('manageUploadsBtn')?.addEventListener('click', openUploadsManager);
+  $('uploadsManagerClose')?.addEventListener('click', closeUploadsManager);
+  $('uploadsManagerBackdrop')?.addEventListener('click', (e) => { if (e.target === $('uploadsManagerBackdrop')) closeUploadsManager(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeLightbox(); closeDocViewer(); closeUploadsManager(); } });
 
-  messageInput.addEventListener('input', () => { autoResize(); updateSendBtn(); });
+  messageInput.addEventListener('input', (e) => {
+    if (!messageInput.value) resetPromptHistoryNav();
+    if (!e.isComposing) autoResize();
+    updateSendBtn();
+  });
+  let _flushingIme = false;
+  messageInput.addEventListener('compositionupdate', (e) => {
+    if (_flushingIme || (e.data?.length || 0) < 24) return;
+    _flushingIme = true;
+    const pos = messageInput.selectionEnd;
+    messageInput.blur();
+    messageInput.focus({ preventScroll: true });
+    if (typeof pos === 'number') messageInput.setSelectionRange(pos, pos);
+    _flushingIme = false;
+  });
+  messageInput.addEventListener('compositionend', () => { autoResize(); updateSendBtn(); });
   messageInput.addEventListener('paste', async (e) => {
     const images = Array.from(e.clipboardData?.items || [])
       .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
@@ -227,7 +397,21 @@ export function setupEventListeners() {
     await addPendingFiles(images);
   });
   messageInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+    if (e.key === ' ' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing) {
+      handleListAutoIndent(e);
+      return;
+    }
+    if (e.key === 'Enter' && !e.isComposing) {
+      if (handleListContinuation(e)) return;
+      if (!e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      handlePromptHistoryNav(e);
+    }
   });
 
   $('modelSelectorBtn').addEventListener('click', (e) => {

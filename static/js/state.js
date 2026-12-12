@@ -12,6 +12,7 @@ function loadUsageCredits() {
       gpt: Math.min(USAGE_CREDIT_MAX, Math.max(0, Number(parsed.gpt) || 0)),
       claude: Math.min(USAGE_CREDIT_MAX, Math.max(0, Number(parsed.claude) || 0)),
       gemini: Math.min(USAGE_CREDIT_MAX, Math.max(0, Number(parsed.gemini) || 0)),
+      nemotron: Math.min(USAGE_CREDIT_MAX, Math.max(0, Number(parsed.nemotron) || 0)),
     };
     if (!localStorage.getItem('usageCreditsSeededV5')) {
       credits.gemini = 0;
@@ -24,14 +25,14 @@ function loadUsageCredits() {
     if (!lastDate) {
       localStorage.setItem('usageCreditsResetDate', todayUtc);
     } else if (lastDate !== todayUtc) {
-      const reset = { gpt: 0, claude: 0, gemini: 0 };
+      const reset = { gpt: 0, claude: 0, gemini: 0, nemotron: 0 };
       localStorage.setItem('usageCredits', JSON.stringify(reset));
       localStorage.setItem('usageCreditsResetDate', todayUtc);
       return reset;
     }
     return credits;
   } catch {
-    return { gpt: 0, claude: 0, gemini: 0 };
+    return { gpt: 0, claude: 0, gemini: 0, nemotron: 0 };
   }
 }
 
@@ -55,7 +56,8 @@ export const state = {
   _pickingSlot: 'left',
   pendingFiles: [],
   webSearch: false,
-  aiSearchGate: localStorage.getItem('aiSearchGate') !== '0',
+  aiSearchGate: true,
+  thinkMode: false,
   reasoningEffort: ['low', 'medium', 'high'].includes(localStorage.getItem('reasoningEffort'))
     ? localStorage.getItem('reasoningEffort')
     : 'low',
@@ -83,15 +85,75 @@ export const state = {
   hasKeyNim: false,
   // hasKeyOllama: false,  // Legacy: Ollama Cloud disabled
   hasKeyCloudflare: false,
-  experimental: false,
+  production: false,
   usageCredits: loadUsageCredits(),
+  promptHistory: loadPromptHistory(),
+  promptHistoryIndex: -1,
+  promptHistoryDraft: '',
 };
+
+const PROMPT_HISTORY_KEY = 'promptHistory';
+const PROMPT_HISTORY_MAX = 100;
+
+function loadPromptHistory() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PROMPT_HISTORY_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(item => typeof item === 'string' && item.trim()).slice(-PROMPT_HISTORY_MAX);
+  } catch {
+    return [];
+  }
+}
+
+function savePromptHistory() {
+  try {
+    localStorage.setItem(PROMPT_HISTORY_KEY, JSON.stringify(state.promptHistory));
+  } catch { /* ignore storage quota errors */ }
+}
+
+/** Record a sent prompt into history and reset navigation state. */
+export function pushPromptHistory(text) {
+  const trimmed = String(text || '').trim();
+  resetPromptHistoryNav();
+  if (!trimmed) return;
+  if (state.promptHistory[state.promptHistory.length - 1] !== trimmed) {
+    state.promptHistory.push(trimmed);
+    if (state.promptHistory.length > PROMPT_HISTORY_MAX) {
+      state.promptHistory = state.promptHistory.slice(-PROMPT_HISTORY_MAX);
+    }
+    savePromptHistory();
+  }
+}
+
+/** Seed prompt history from existing chat messages when local history is empty. */
+export function seedPromptHistoryFromMessages(messages) {
+  if (state.promptHistory.length > 0 || !Array.isArray(messages)) return;
+  const seeded = [];
+  for (const m of messages) {
+    if (m.role !== 'user') continue;
+    const trimmed = String(m.content || '').trim();
+    if (trimmed && seeded[seeded.length - 1] !== trimmed) {
+      seeded.push(trimmed);
+    }
+  }
+  if (seeded.length) {
+    state.promptHistory = seeded.slice(-PROMPT_HISTORY_MAX);
+    savePromptHistory();
+  }
+}
+
+/** Reset active Up/Down prompt history navigation. */
+export function resetPromptHistoryNav() {
+  state.promptHistoryIndex = -1;
+  state.promptHistoryDraft = '';
+}
 
 export function getUsageFamily(modelNameOrId = '') {
   const s = String(modelNameOrId).toLowerCase();
   if (s.includes('gpt')) return 'gpt';
   if (s.includes('claude')) return 'claude';
   if (s.includes('gemini')) return 'gemini';
+  if (s.includes('nemotron') || s.includes('nvidia')) return 'nemotron';
   return null;
 }
 
@@ -99,7 +161,7 @@ export function ensureUsageCreditsCurrent() {
   const todayUtc = utcDateKey();
   const lastDate = localStorage.getItem('usageCreditsResetDate');
   if (lastDate && lastDate !== todayUtc) {
-    state.usageCredits = { gpt: 0, claude: 0, gemini: 0 };
+    state.usageCredits = { gpt: 0, claude: 0, gemini: 0, nemotron: 0 };
     localStorage.setItem('usageCredits', JSON.stringify(state.usageCredits));
     localStorage.setItem('usageCreditsResetDate', todayUtc);
   } else if (!lastDate) {
@@ -109,7 +171,7 @@ export function ensureUsageCreditsCurrent() {
 }
 
 export function isOutOfCredit(modelNameOrId) {
-  if (!state.experimental) return false;
+  if (!state.production) return false;
   ensureUsageCreditsCurrent();
   const family = getUsageFamily(modelNameOrId);
   if (!family) return false;
@@ -118,23 +180,43 @@ export function isOutOfCredit(modelNameOrId) {
 
 const EFFORT_MULTIPLIERS = { low: 1.0, medium: 1.5, high: 2.0 };
 
-export function isVisionMultiplierModel(modelNameOrId = '') {
-  const s = String(modelNameOrId).toLowerCase();
-  return s.includes('astra') || s.includes('opus') || s.includes('carbon');
+export const MODEL_TIERS = {
+  lightweight: { key: 'lightweight', label: 'Lightweight · Budget',  multiplier: 1.0, rateLabel: 'x1.0 quota', desc: 'Fast everyday question' },
+  balanced:    { key: 'balanced',    label: 'Balanced · Standard',   multiplier: 1.5, rateLabel: 'x1.5 quota', desc: 'Moderate effort task' },
+  flagship:    { key: 'flagship',    label: 'Flagship · Premium',    multiplier: 2.0, rateLabel: 'x2.0 quota', desc: 'Heavy duty research' },
+};
+
+export function getModelTierInfo(modelOrNameOrId) {
+  let tierKey = '';
+  if (modelOrNameOrId && typeof modelOrNameOrId === 'object') {
+    tierKey = String(modelOrNameOrId.tier || '').toLowerCase();
+  } else if (modelOrNameOrId) {
+    const needle = String(modelOrNameOrId);
+    const baseNeedle = needle.split('::')[0];
+    const allModels = [...(state.modelsNim || []), ...(state.modelsCloudflare || [])];
+    const found = allModels.find(m => m.id === needle)
+      || allModels.find(m => m.name === needle)
+      || allModels.find(m => (m.api_id || m.id.split('::')[0]) === baseNeedle);
+    tierKey = String(found?.tier || '').toLowerCase();
+  }
+  return MODEL_TIERS[tierKey] || MODEL_TIERS.lightweight;
 }
 
 export function recordUsageCredit(
-  modelNameOrId,
+  modelOrNameOrId,
   outputChars,
   reasoningEffort = 'low',
   { inputChars = 0, imageCount = 0, unextractedFileCount = 0 } = {},
 ) {
-  if (!state.experimental) return 0;
+  if (!state.production) return 0;
   ensureUsageCreditsCurrent();
-  const family = getUsageFamily(modelNameOrId);
+  const labelOrId = (modelOrNameOrId && typeof modelOrNameOrId === 'object')
+    ? (modelOrNameOrId.name || modelOrNameOrId.id || '')
+    : modelOrNameOrId;
+  const family = getUsageFamily(labelOrId);
   if (!family || (outputChars <= 0 && inputChars <= 0 && imageCount <= 0 && unextractedFileCount <= 0)) return 0;
   const effortMult = EFFORT_MULTIPLIERS[reasoningEffort] ?? 1.0;
-  const modelMult = isVisionMultiplierModel(modelNameOrId) ? 2.0 : 1.0;
+  const modelMult = getModelTierInfo(modelOrNameOrId).multiplier;
   const mult = effortMult * modelMult;
   const totalTextChars = Math.max(0, outputChars) + Math.max(0, inputChars);
   const textCredits = Math.round((totalTextChars / 4) * mult);
@@ -146,7 +228,7 @@ export function recordUsageCredit(
 }
 
 export function applyUsageCreditCheat(rawText) {
-  if (!state.experimental) return null;
+  if (!state.production) return null;
   const trimmed = (rawText || '').trim();
   const match = trimmed.match(/^\/(reset|[+-]\d+)\s+([a-z]+)$/i);
   if (!match) return null;
@@ -156,7 +238,7 @@ export function applyUsageCreditCheat(rawText) {
   if (!family) return null;
 
   ensureUsageCreditsCurrent();
-  const targets = family === 'all' ? ['gpt', 'claude', 'gemini'] : [family];
+  const targets = family === 'all' ? ['gpt', 'claude', 'gemini', 'nemotron'] : [family];
   const delta = op === 'reset' ? null : parseInt(op, 10);
   for (const key of targets) {
     state.usageCredits[key] = delta === null
@@ -212,8 +294,14 @@ export function getProviderDefaultModel(provider) {
 }
 
 export function getModelProvider(modelId) {
-  return PROVIDERS.find(
+  if (!modelId) return null;
+  const exact = PROVIDERS.find(
     (provider) => getProviderModels(provider).some((model) => model.id === modelId),
+  );
+  if (exact) return exact;
+  const baseId = String(modelId).split('::')[0];
+  return PROVIDERS.find(
+    (provider) => getProviderModels(provider).some((model) => (model.api_id || model.id.split('::')[0]) === baseId),
   ) || null;
 }
 
@@ -323,7 +411,84 @@ export function setAiSearchGate(on) {
   const btn = $('aiSearchToggle');
   if (!btn) return;
   btn.classList.toggle('active', on);
-  btn.title = on ? 'AI Search Gate: ON' : 'AI Search Gate: OFF';
+  btn.title = on ? 'AI Tools: ON' : 'AI Tools: OFF';
+}
+
+let _thinkWarnTimer = null;
+
+function _hideThinkBanner() {
+  const banner = $('thinkModeWarning');
+  if (!banner || banner.style.display === 'none' || banner.classList.contains('hiding')) return;
+  banner.classList.add('hiding');
+  banner.addEventListener('animationend', () => {
+    banner.style.display = 'none';
+    banner.classList.remove('hiding');
+  }, { once: true });
+}
+
+export function setThinkBannerVisible(visible) {
+  const banner = $('thinkModeWarning');
+  if (!banner) return;
+  if (visible) {
+    clearTimeout(_thinkWarnTimer);
+    banner.classList.remove('hiding');
+    banner.style.display = 'flex';
+  } else {
+    _hideThinkBanner();
+  }
+}
+
+export function showThinkWarningBriefly() {
+  clearTimeout(_thinkWarnTimer);
+  const badge = $('thinkModeTopBadge');
+  if (badge) badge.style.display = 'none';
+  setThinkBannerVisible(true);
+  _thinkWarnTimer = setTimeout(() => {
+    if (!state.thinkMode) return;
+    _hideThinkBanner();
+    if (badge) {
+      badge.classList.remove('hiding');
+      badge.style.display = 'inline-flex';
+    }
+  }, 3000);
+}
+
+function _hideThinkBadge() {
+  const badge = $('thinkModeTopBadge');
+  if (!badge || badge.style.display === 'none' || badge.classList.contains('hiding')) return;
+  badge.classList.add('hiding');
+  badge.addEventListener('animationend', () => {
+    if (!state.thinkMode) {
+      badge.style.display = 'none';
+      badge.classList.remove('hiding');
+    }
+  }, { once: true });
+}
+
+export function setThinkMode(on, showWarning = true) {
+  state.thinkMode = on;
+  localStorage.setItem('thinkMode', on ? '1' : '0');
+  const btn = $('thinkModeToggle');
+  if (btn) {
+    btn.classList.toggle('active', on);
+    btn.title = on ? 'Thinking Mode: ON' : 'Thinking Mode: OFF';
+  }
+  document.querySelector('.input-box')?.classList.toggle('think-active', on);
+  if (on) {
+    if (showWarning) {
+      showThinkWarningBriefly();
+    } else {
+      const badge = $('thinkModeTopBadge');
+      if (badge) {
+        badge.classList.remove('hiding');
+        badge.style.display = 'inline-flex';
+      }
+    }
+  } else {
+    clearTimeout(_thinkWarnTimer);
+    _hideThinkBanner();
+    _hideThinkBadge();
+  }
 }
 
 export function setReasoningEffort(effort, slot = 'left') {
@@ -397,9 +562,13 @@ export function setProvider(p) {
   state.models = keys ? state[keys[0]] : [];
   state.defaultModel = keys ? state[keys[1]] : null;
   
-  // If selected model isn't in new provider, fallback to default
-  if (!p || !state.models.find(m => m.id === state.selectedModel)) {
+  // If selected model isn't in new provider, fallback to matching api_id or default
+  if (!p) {
     state.selectedModel = state.defaultModel;
+  } else if (!state.models.find(m => m.id === state.selectedModel)) {
+    const baseId = state.selectedModel ? String(state.selectedModel).split('::')[0] : '';
+    const byApiId = baseId ? state.models.find(m => (m.api_id || m.id.split('::')[0]) === baseId) : null;
+    state.selectedModel = byApiId ? byApiId.id : state.defaultModel;
   }
   
   // Sync the UI pills

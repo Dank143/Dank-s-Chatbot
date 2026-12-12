@@ -217,7 +217,8 @@ _inflight: "dict[tuple, asyncio.Future]" = {}
 
 
 async def _run_with_hard_timeout(
-    query: str, num_urls: int, history_context: str, chat_id: str, cache_key: tuple
+    query: str, num_urls: int, history_context: str, chat_id: str, cache_key: tuple,
+    skip_rewrite: bool = False, pre_rewrite: dict | None = None,
 ) -> tuple[str, dict]:
     def _fail(extra: dict) -> tuple[str, dict]:
         result = (
@@ -239,7 +240,7 @@ async def _run_with_hard_timeout(
 
     try:
         return await asyncio.wait_for(
-            _fetch_web_context_inner(query, num_urls, history_context, chat_id),
+            _fetch_web_context_inner(query, num_urls, history_context, chat_id, skip_rewrite=skip_rewrite, pre_rewrite=pre_rewrite),
             timeout=_HARD_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
@@ -251,7 +252,8 @@ async def _run_with_hard_timeout(
 
 
 async def fetch_web_context(
-    query: str, num_urls: int = _MAX_URLS, history_context: str = "", chat_id: str = ""
+    query: str, num_urls: int = _MAX_URLS, history_context: str = "", chat_id: str = "",
+    skip_rewrite: bool = False, pre_rewrite: dict | None = None,
 ) -> tuple[str, dict]:
     """Search and extract at most five pages, coalescing identical requests."""
     num_urls = min(5, max(3, int(num_urls)))
@@ -268,7 +270,7 @@ async def fetch_web_context(
     future: "asyncio.Future" = asyncio.get_running_loop().create_future()
     _inflight[cache_key] = future
     try:
-        result = await _run_with_hard_timeout(query, num_urls, history_context, chat_id, cache_key)
+        result = await _run_with_hard_timeout(query, num_urls, history_context, chat_id, cache_key, skip_rewrite=skip_rewrite, pre_rewrite=pre_rewrite)
     except BaseException as exc:
         if not future.done():
             future.set_exception(exc)
@@ -283,7 +285,8 @@ async def fetch_web_context(
 
 
 async def _fetch_web_context_inner(
-    query: str, num_urls: int = _MAX_URLS, history_context: str = "", chat_id: str = ""
+    query: str, num_urls: int = _MAX_URLS, history_context: str = "", chat_id: str = "",
+    skip_rewrite: bool = False, pre_rewrite: dict | None = None,
 ) -> tuple[str, dict]:
     """Rewrite, search/extract, rerank, and assemble context within 14.5 seconds."""
     started = time.monotonic()
@@ -299,9 +302,9 @@ async def _fetch_web_context_inner(
             intent = pattern_intent
             break
 
-    if intent is None:
+    if intent is None and not skip_rewrite:
         try:
-            rewrite_result = await asyncio.wait_for(
+            rewrite_result = pre_rewrite if pre_rewrite is not None else await asyncio.wait_for(
                 _rewrite_query(query, history_context),
                 timeout=min(_REWRITE_TIMEOUT_SECONDS, max(0.1, deadline - time.monotonic())),
             )
@@ -460,6 +463,7 @@ async def _fetch_web_context_inner(
         debug["sources"].append(
             {
                 "url": result["url"],
+                "title": (result.get("title") or "").strip(),
                 "method": method,
                 "chars": len(content),
                 "relevant": accepted,
@@ -514,6 +518,7 @@ async def _fetch_web_context_inner(
             debug["sources"].append(
                 {
                     "url": result["url"],
+                    "title": (result.get("title") or "").strip(),
                     "method": "snippet",
                     "chars": len(snippet),
                     "relevant": True,

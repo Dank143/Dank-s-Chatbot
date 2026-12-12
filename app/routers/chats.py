@@ -77,7 +77,33 @@ async def update_chat(chat_id: str, body: UpdateChatBody):
 
 @router.delete("/{chat_id}")
 async def delete_chat(chat_id: str):
-    await db_execute("DELETE FROM chats WHERE id=?", (chat_id,))
+    from app.llm import parse_attachments
+
+    def _task(conn):
+        rows = conn.execute(
+            "SELECT attachments FROM messages WHERE chat_id=? AND attachments IS NOT NULL",
+            (chat_id,),
+        ).fetchall()
+        candidate_ids = {
+            doc.get("fileId")
+            for row in rows
+            for doc in parse_attachments(row["attachments"])["documents"]
+            if doc.get("fileId")
+        }
+        conn.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+        if candidate_ids:
+            still_used = {
+                doc.get("fileId")
+                for row in conn.execute("SELECT attachments FROM messages WHERE attachments IS NOT NULL").fetchall()
+                for doc in parse_attachments(row["attachments"])["documents"]
+                if doc.get("fileId")
+            }
+            to_delete = list(candidate_ids - still_used)
+            if to_delete:
+                placeholders = ",".join("?" for _ in to_delete)
+                conn.execute(f"DELETE FROM file_blobs WHERE id IN ({placeholders})", to_delete)
+
+    await run_db_task(_task)
     return {"success": True}
 
 
@@ -120,19 +146,20 @@ async def duplicate_chat(chat_id: str):
             )
         )
         
-        for msg in msgs:
-            msg_id = message_ids[msg["id"]]
-            conn.execute(
-                """INSERT INTO messages (
-                    id, chat_id, role, content, created_at, attachments, model, 
-                    duo_side, search_data, timing_data, persona
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        conn.executemany(
+            """INSERT INTO messages (
+                id, chat_id, role, content, created_at, attachments, model,
+                duo_side, search_data, timing_data, persona
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            [
                 (
-                    msg_id, new_chat_id, msg["role"], msg["content"], msg["created_at"], 
-                    msg["attachments"], msg["model"], msg["duo_side"], 
-                    msg["search_data"], msg["timing_data"], msg["persona"]
+                    message_ids[msg["id"]], new_chat_id, msg["role"], msg["content"],
+                    msg["created_at"], msg["attachments"], msg["model"], msg["duo_side"],
+                    msg["search_data"], msg["timing_data"], msg["persona"],
                 )
-            )
+                for msg in msgs
+            ],
+        )
         return {"id": new_chat_id}
 
     return await run_db_task(_task)

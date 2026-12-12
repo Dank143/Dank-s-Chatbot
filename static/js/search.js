@@ -6,13 +6,16 @@ export class ChatSearchModal {
   constructor() {
     this.selectionMode = false;
     this.selectedChatIds = new Set();
+    this.sortBy = 'newest';
     this._cachedSortedChats = [];
+    this._searchTimer = null;
 
     // DOM Elements
     this.backdrop = document.getElementById('chatSearchBackdrop');
     this.modalInput = document.getElementById('chatSearchModalInput');
     this.list = document.getElementById('chatSearchList');
     this.normalHeader = document.getElementById('chatSearchNormalHeader');
+    this.totalCount = document.getElementById('chatSearchTotalCount');
     this.selectionHeader = document.getElementById('chatSearchSelectionHeader');
     this.selectionCount = document.getElementById('chatSearchSelectionCount');
     this.normalActions = document.getElementById('chatSearchNormalActions');
@@ -25,6 +28,10 @@ export class ChatSearchModal {
     this.starBtn = document.getElementById('chatSearchStarBtn');
     this.deleteBtn = document.getElementById('chatSearchDeleteBtn');
     this.cancelBtn = document.getElementById('chatSearchCancelBtn');
+    this.sortWrap = document.getElementById('chatSortWrap');
+    this.sortBtn = document.getElementById('chatSortBtn');
+    this.sortLabel = document.getElementById('chatSortLabel');
+    this.sortMenu = document.getElementById('chatSortMenu');
 
     // Trigger Elements (external buttons that open the modal)
     this.searchChatBtn = document.getElementById('searchChatBtn');
@@ -48,12 +55,39 @@ export class ChatSearchModal {
     });
 
     // Input & Actions
-    this.modalInput.addEventListener('input', () => this.render());
+    this.modalInput.addEventListener('input', () => {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = setTimeout(() => this.render(), 150);
+    });
 
     this.selectBtn.addEventListener('click', () => {
       this.selectionMode = true;
       this.render();
     });
+
+    if (this.sortBtn && this.sortMenu) {
+      this.sortBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isOpen = this.sortMenu.style.display !== 'none';
+        this.sortMenu.style.display = isOpen ? 'none' : 'flex';
+        this.sortBtn.setAttribute('aria-expanded', String(!isOpen));
+      });
+      this.sortMenu.addEventListener('click', (e) => {
+        const opt = e.target.closest('[data-sort]');
+        if (!opt) return;
+        this.sortBy = opt.dataset.sort;
+        this.sortLabel.textContent = opt.textContent;
+        this.sortMenu.querySelectorAll('[data-sort]').forEach((b) => {
+          b.classList.toggle('active', b === opt);
+        });
+        this.closeSortMenu();
+        this.refreshCache();
+        this.render();
+      });
+      document.addEventListener('click', (e) => {
+        if (!e.target.closest('#chatSortWrap')) this.closeSortMenu();
+      });
+    }
 
     this.newBtn.addEventListener('click', () => {
       this.close();
@@ -79,7 +113,14 @@ export class ChatSearchModal {
     this.modalInput.focus();
   }
 
+  closeSortMenu() {
+    if (this.sortMenu) this.sortMenu.style.display = 'none';
+    if (this.sortBtn) this.sortBtn.setAttribute('aria-expanded', 'false');
+  }
+
   close() {
+    clearTimeout(this._searchTimer);
+    this.closeSortMenu();
     this.backdrop.style.display = 'none';
     this.resetSelection();
   }
@@ -91,9 +132,12 @@ export class ChatSearchModal {
   }
 
   refreshCache() {
-    this._cachedSortedChats = [...state.chats].sort(
-      (a, b) => new Date(b.updated_at) - new Date(a.updated_at),
-    );
+    this._cachedSortedChats = [...state.chats].sort((a, b) => {
+      if (this.sortBy === 'oldest') return new Date(a.updated_at) - new Date(b.updated_at);
+      if (this.sortBy === 'az') return (a.title || '').localeCompare(b.title || '');
+      if (this.sortBy === 'za') return (b.title || '').localeCompare(a.title || '');
+      return new Date(b.updated_at) - new Date(a.updated_at);
+    });
   }
 
   formatRelativeDate(isoString) {
@@ -112,22 +156,32 @@ export class ChatSearchModal {
     return date.toLocaleDateString('en-US', options);
   }
 
-  render() {
+  updateSelectionHeader() {
     if (this.selectionMode) {
       this.normalHeader.style.display = 'none';
       this.selectionHeader.style.display = 'flex';
       this.normalActions.style.display = 'none';
       this.selectionActions.style.display = 'flex';
-      this.selectionCount.textContent = `${this.selectedChatIds.size} chat(s) selected`;
-      
-      const hasSelection = this.selectedChatIds.size > 0;
+      const count = this.selectedChatIds.size;
+      this.selectionCount.textContent = `${count} chat(s) selected`;
+      const hasSelection = count > 0;
       this.starBtn.disabled = !hasSelection;
+      this.starBtn.textContent = `Star/Unstar (${count})`;
       this.deleteBtn.disabled = !hasSelection;
+      this.deleteBtn.textContent = `Delete (${count})`;
     } else {
       this.normalHeader.style.display = 'flex';
       this.selectionHeader.style.display = 'none';
       this.normalActions.style.display = 'flex';
       this.selectionActions.style.display = 'none';
+    }
+  }
+
+  render() {
+    this.updateSelectionHeader();
+    if (this.totalCount) {
+      const n = state.chats.length;
+      this.totalCount.textContent = `(${n} chat${n === 1 ? '' : 's'})`;
     }
 
     const query = (this.modalInput.value || '').toLowerCase();
@@ -153,6 +207,7 @@ export class ChatSearchModal {
     visibleChats.forEach(chat => {
       const el = document.createElement('div');
       el.className = 'chat-search-item' + (this.selectedChatIds.has(chat.id) ? ' selected' : '');
+      el.dataset.chatId = chat.id;
 
       const leftWrap = document.createElement('div');
       leftWrap.className = 'chat-search-item-left';
@@ -169,7 +224,8 @@ export class ChatSearchModal {
           } else {
             this.selectedChatIds.delete(chat.id);
           }
-          this.render();
+          el.classList.toggle('selected', checkbox.checked);
+          this.updateSelectionHeader();
         });
         leftWrap.appendChild(checkbox);
       } else {
@@ -231,14 +287,20 @@ export class ChatSearchModal {
 
   handleSelectAll() {
     const query = (this.modalInput.value || '').toLowerCase();
-    const visibleChats = state.chats.filter(c => c.title.toLowerCase().includes(query));
+    const visibleChats = this._cachedSortedChats.filter(c => c.title.toLowerCase().includes(query));
     
     if (this.selectedChatIds.size === visibleChats.length && visibleChats.length > 0) {
       this.selectedChatIds.clear();
     } else {
       visibleChats.forEach(c => this.selectedChatIds.add(c.id));
     }
-    this.render();
+    this.list.querySelectorAll('.chat-search-item').forEach(el => {
+      const checked = this.selectedChatIds.has(el.dataset.chatId);
+      el.classList.toggle('selected', checked);
+      const cb = el.querySelector('.chat-select-checkbox');
+      if (cb) cb.checked = checked;
+    });
+    this.updateSelectionHeader();
   }
 
   async handleDeleteSelected() {

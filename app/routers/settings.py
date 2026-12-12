@@ -8,7 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, Query
 from openai import AsyncOpenAI
 
 from app.config import (
-    CONFIG_PATH, load_config, replace_scalar, set_env_key, set_env_var,
+    CONFIG_PATH, load_config, replace_scalar, resolve_api_model, set_env_key, set_env_var,
     provider_api, provider_models, provider_default_model, provider_for_model,
     get_personas, get_common_system_prompt
 )
@@ -32,16 +32,17 @@ _PERSONA_ORDER = {
 async def _ping_model(model: str, provider: str = "nim") -> None:
     """One-token request to spin up a serverless model; errors silently ignored."""
     api = provider_api(provider)
-    if not api.get("key") or not model:
+    api_model = resolve_api_model(model)
+    if not api.get("key") or not api_model:
         return
     try:
         client = get_client(provider)
         await client.chat.completions.create(
-            model=model,
+            model=api_model,
             messages=[{"role": "user", "content": "hi"}],
             max_tokens=1,
             stream=False,
-            **provider_create_kwargs(provider, model=model),
+            **provider_create_kwargs(provider, model=api_model),
         )
     except Exception:
         pass
@@ -54,13 +55,14 @@ async def warmup(background_tasks: BackgroundTasks, body: WarmupBody | None = Bo
     if not model:
         # Fall back to NIM default when no model specified (boot warmup).
         model = provider_default_model("nim")
-    if not model:
+    api_model = resolve_api_model(model)
+    if not api_model:
         return {"ok": True}
     now = time.monotonic()
-    if now - _last_warmup.get(model, 0.0) > _WARMUP_TTL:
-        _last_warmup[model] = now
+    if now - _last_warmup.get(api_model, 0.0) > _WARMUP_TTL:
+        _last_warmup[api_model] = now
         prov = provider_for_model(model)
-        background_tasks.add_task(_ping_model, model, prov)
+        background_tasks.add_task(_ping_model, api_model, prov)
     return {"ok": True}
 
 
@@ -81,7 +83,7 @@ def get_settings(provider: str = Query("nim"), reveal_key: bool = False):
     hint = key[-4:] if has_key else ""
     defaults = load_config().get("defaults", {})
     temperature = defaults.get("temperature", 0.7)
-    experimental = bool(defaults.get("experimental", False))
+    production = bool(defaults.get("production", False))
     return {
         "base_url": api.get("base_url", ""),
         "account_id": api.get("account_id", ""),
@@ -90,7 +92,7 @@ def get_settings(provider: str = Query("nim"), reveal_key: bool = False):
         "key_len": len(key) if has_key else 0,
         "key": key if has_key and reveal_key else "",
         "temperature": temperature,
-        "experimental": experimental,
+        "production": production,
     }
 
 
@@ -108,7 +110,7 @@ async def verify_key(body: VerifyKeyBody):
     if not key:
         return {"valid": False, "error": "API key cannot be empty."}
     try:
-        verify_model = provider_default_model(body.provider)
+        verify_model = resolve_api_model(provider_default_model(body.provider))
         if not verify_model:
             return {"valid": False, "error": f"No verification model is configured for {body.provider}."}
         
@@ -120,12 +122,15 @@ async def verify_key(body: VerifyKeyBody):
                 base_url_str = re.sub(r"accounts/[^/]+", f"accounts/{body.account_id.strip()}", base_url_str)
             
         client = AsyncOpenAI(api_key=key, base_url=base_url_str, timeout=5.0)
-        await client.chat.completions.create(
-            model=verify_model,
-            messages=[{"role": "user", "content": "hi"}],
-            max_tokens=1,
-            **provider_create_kwargs(body.provider, model=verify_model),
-        )
+        try:
+            await client.chat.completions.create(
+                model=verify_model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=1,
+                **provider_create_kwargs(body.provider, model=verify_model),
+            )
+        finally:
+            await client.close()
         is_local = "localhost" in body.base_url.lower() or "127.0.0.1" in body.base_url
         msg = "Local endpoint connected." if is_local else "Key is valid!"
         return {"valid": True, "message": msg}

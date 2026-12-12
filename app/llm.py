@@ -8,7 +8,7 @@ from typing import Any, TypeAlias, TypedDict
 
 import httpx
 from openai import AsyncOpenAI
-from app.config import provider_api
+from app.config import provider_api, resolve_api_model
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,17 @@ def get_client(provider: str) -> AsyncOpenAI:
             ),
         )
     return CLIENT_CACHE[key]
+
+
+async def close_clients() -> None:
+    """Close and clear all cached AsyncOpenAI clients on shutdown."""
+    clients = list(CLIENT_CACHE.values())
+    CLIENT_CACHE.clear()
+    for client in clients:
+        try:
+            await client.close()
+        except Exception:
+            logger.debug("Failed to close cached OpenAI client", exc_info=True)
 
 
 _CREATOR_KEYWORDS_EN = {"??:D??"} # {"creator", "maker", "developer", "father", "daddy"}
@@ -172,6 +183,8 @@ def build_api_content(text: str, attachments: AttachmentData) -> ApiContent:
         return full_text
     parts: list[dict] = [{"type": "text", "text": full_text}] if full_text else []
     for img in images:
+        if isinstance(img, dict) and img.get("deleted"):
+            continue
         # Support both old format (plain URL string) and new format ({name, dataUrl} object).
         url = img["dataUrl"] if isinstance(img, dict) else img
         parts.append({"type": "image_url", "image_url": {"url": url}})
@@ -184,6 +197,35 @@ def _to_parts(content: ApiContent) -> list[dict[str, Any]]:
 
 NIM_DISABLE_THINKING_BODY: dict[str, Any] = {
     "chat_template_kwargs": {"enable_thinking": False},
+}
+# Inkling 2 emits `<|content_thinking|>` (token ID 200008) even when `reasoning_effort="none"`,
+# and can also attempt unprompted native tool calls (`<|content_invoke_tool_json|>` = 200049,
+# `<|content_invoke_tool_text|>` = 200057, e.g. `search_query`) which leak raw framing tokens
+# when `tools` is omitted. Pair `reasoning_effort="none"` with `logit_bias` on all three tokens
+# plus `INKLING_NO_TOOLS_DIRECTIVE` in `extra_system`.
+INKLING_DISABLE_THINKING_KWARGS: dict[str, Any] = {
+    "reasoning_effort": "none",
+    "logit_bias": {
+        "200008": -100,  # <|content_thinking|>
+        "200049": -100,  # <|content_invoke_tool_json|>
+        "200057": -100,  # <|content_invoke_tool_text|>
+    },
+}
+INKLING_NO_TOOLS_DIRECTIVE: str = (
+    "No external tools (such as search_query) are available. "
+    "Never invoke tools; respond directly in plain text."
+)
+MINIMAX_NO_TOOLS_DIRECTIVE: str = (
+    "No external tools are available. "
+    "Never invoke tools or emit tool-call/formatting tags; respond directly in plain text."
+)
+# StepFun 5 Preview hardcodes `<|im_start|>assistant\n<think>` in `add_generation_prompt`.
+# Prefilling an empty closed `<think>\n</think>\n` assistant message with `continue_final_message=True`
+# and blocking `<think>`/`</think>` (128798/128799) skips thinking completely; NIM's parser still
+# places the generated answer in `reasoning_content`, which `llm_stream` remaps to visible deltas.
+STEPFUN_DISABLE_THINKING_KWARGS: dict[str, Any] = {
+    "logit_bias": {"128798": -100, "128799": -100},
+    "extra_body": {"add_generation_prompt": False, "continue_final_message": True},
 }
 NIM_REASONING_EFFORT: str = "low"
 ALLOWED_REASONING_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
@@ -200,15 +242,22 @@ def provider_create_kwargs(
     """Return provider-specific extra kwargs for chat.completions.create()."""
     if provider != "nim":
         return {}
-    effort = reasoning_effort if reasoning_effort in ALLOWED_REASONING_EFFORTS else NIM_REASONING_EFFORT
-    if model and model in _MODEL_CREATE_KWARGS_CACHE:
-        cached = dict(_MODEL_CREATE_KWARGS_CACHE[model])
-        if "reasoning_effort" in cached:
+    api_model = resolve_api_model(model)
+    if api_model and api_model in _MODEL_CREATE_KWARGS_CACHE:
+        cached = dict(_MODEL_CREATE_KWARGS_CACHE[api_model])
+        if "reasoning_effort" in cached and cached["reasoning_effort"] != "none":
+            effort = reasoning_effort if reasoning_effort in ALLOWED_REASONING_EFFORTS else NIM_REASONING_EFFORT
             cached["reasoning_effort"] = effort
         return cached
+    if api_model and api_model.lower().startswith("thinkingmachines/inkling-2"):
+        return {
+            "reasoning_effort": INKLING_DISABLE_THINKING_KWARGS["reasoning_effort"],
+            "logit_bias": dict(INKLING_DISABLE_THINKING_KWARGS["logit_bias"]),
+        }
+    effort = reasoning_effort if reasoning_effort in ALLOWED_REASONING_EFFORTS else NIM_REASONING_EFFORT
     if reasoning == "low":
         return {"reasoning_effort": reasoning_effort if reasoning_effort in ALLOWED_REASONING_EFFORTS else "low"}
-    if reasoning == "off":
+    if reasoning == "off" or reasoning is False:
         return {"extra_body": NIM_DISABLE_THINKING_BODY}
     return {
         "reasoning_effort": effort,
@@ -222,11 +271,18 @@ def _fallback_create_kwargs(exc: Exception, create_kwargs: dict[str, Any]) -> di
         return None
     msg = str(exc).lower()
     reduced = dict(create_kwargs)
+    if "logit_bias" in msg and "logit_bias" in reduced:
+        reduced.pop("logit_bias", None)
+        return reduced
     if ("chat_template_kwargs" in msg or "enable_thinking" in msg) and "extra_body" in reduced:
         reduced.pop("extra_body", None)
         return reduced
     if "reasoning_effort" in msg and "reasoning_effort" in reduced:
         reduced.pop("reasoning_effort", None)
+        return reduced
+    if "tool" in msg and ("tools" in reduced or "tool_choice" in reduced):
+        reduced.pop("tools", None)
+        reduced.pop("tool_choice", None)
         return reduced
     # Generic 400/422: drop disable-thinking first so reasoning_effort remains as fallback.
     if "extra_body" in reduced:
@@ -245,7 +301,28 @@ def reasoning_controls(
     reasoning_effort: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Map a model's provider / YAML `reasoning` tag to (extra create() kwargs, system suffix)."""
-    return provider_create_kwargs(provider or "", model=model, reasoning=reasoning, reasoning_effort=reasoning_effort), None
+    api_model = resolve_api_model(model)
+    if (
+        provider == "nim"
+        and api_model
+        and api_model.lower().startswith("stepfun-ai/step-5")
+        and api_model not in _MODEL_CREATE_KWARGS_CACHE
+    ):
+        return {
+            "logit_bias": dict(STEPFUN_DISABLE_THINKING_KWARGS["logit_bias"]),
+            "extra_body": dict(STEPFUN_DISABLE_THINKING_KWARGS["extra_body"]),
+        }, None
+    extra_system: str | None = None
+    if provider == "nim" and api_model:
+        lower_model = api_model.lower()
+        if lower_model.startswith("thinkingmachines/inkling-2"):
+            extra_system = INKLING_NO_TOOLS_DIRECTIVE
+        elif lower_model.startswith("minimaxai/"):
+            extra_system = MINIMAX_NO_TOOLS_DIRECTIVE
+    return (
+        provider_create_kwargs(provider or "", model=api_model, reasoning=reasoning, reasoning_effort=reasoning_effort),
+        extra_system,
+    )
 
 
 def build_messages(
@@ -268,8 +345,9 @@ def build_messages(
     raw: list[ApiMessage] = []
     for i, r in enumerate(rows):
         att = parse_attachments(r["attachments"])
-        had_images = bool(att["images"])
-        had_documents = bool(att["documents"])
+        had_images = any(not (isinstance(img, dict) and img.get("deleted")) for img in att["images"])
+        had_documents = any(not d.get("deleted") for d in att["documents"])
+        doc_names = [d.get("name", "") for d in att["documents"] if d.get("name") and not d.get("deleted")]
         # Images are only useful on the current turn; retain all document text as chat context.
         if i != last_user_idx:
             att["images"] = []
@@ -280,7 +358,10 @@ def build_messages(
         if r["role"] == "assistant":
             stripped = re.sub(r"<think>.*?</think>\n?", "", raw_text, flags=re.DOTALL).strip()
             raw_text = stripped if stripped else "[Thought process omitted]"
-            
+
+        if r["role"] == "user" and doc_names:
+            raw_text = f"[Attached files: {', '.join(doc_names)}]\n{raw_text}".strip()
+
         content = build_api_content(raw_text, att)
         if i == last_user_idx and document_context:
             excerpt = (
@@ -331,6 +412,9 @@ def build_messages(
 _THINK_OPEN  = "<think>"
 _THINK_CLOSE = "</think>"
 _CHANNEL_OPEN_RE = re.compile(r'<\|channel>[^\n]*\n?')
+_MINIMAX_GLITCH_RE = re.compile(
+    r'(?:\.?\]\s*<\s*)?\]minimax\[(?:\s*>\s*\[)?|</?minimax:[^>]*>|\[/?minimax:[^\]]*\]'
+)
 
 def _is_rate_limit(exc: Exception) -> bool:
     s = str(exc).lower()
@@ -353,6 +437,7 @@ async def llm_stream(
     in_think = False
     tag_buf = ""  # holds tail chars that might be a partial tag
     raw_chunks: list[str] = []  # raw model text (pre-think-filter), for blank rescue
+    tool_calls_acc: dict[int, dict[str, Any]] = {}
     t_start = time.monotonic()  # request sent
     t_first = None              # first content chunk received (time-to-first-token)
     t_think_start = None        # when thinking began
@@ -400,15 +485,22 @@ async def llm_stream(
                 in_think = True
         return "".join(visible), "".join(thinking)
 
+    api_model = resolve_api_model(model) or model
     try:
         last_exc = None
         create_kwargs = dict(extra_create or {})
         transient_retries = 0
         while True:
             try:
+                prefill_closed_think = bool((create_kwargs.get("extra_body") or {}).get("continue_final_message"))
+                req_messages = (
+                    [*messages, {"role": "assistant", "content": "<think>\n</think>\n"}]
+                    if prefill_closed_think
+                    else messages
+                )
                 stream = await client.chat.completions.create(
-                    model=model,
-                    messages=messages,
+                    model=api_model,
+                    messages=req_messages,
                     stream=True,
                     max_tokens=max_tokens,
                     temperature=temperature,
@@ -421,11 +513,33 @@ async def llm_stream(
                     if choice.finish_reason:
                         finish_reason = choice.finish_reason
                     delta = choice.delta
+                    delta_tcs = getattr(delta, "tool_calls", None)
+                    if delta_tcs:
+                        for tc in delta_tcs:
+                            idx = getattr(tc, "index", 0) or 0
+                            entry = tool_calls_acc.setdefault(
+                                idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                            )
+                            if getattr(tc, "id", None):
+                                entry["id"] = tc.id
+                            fn = getattr(tc, "function", None)
+                            if fn:
+                                if getattr(fn, "name", None):
+                                    entry["function"]["name"] += fn.name
+                                if getattr(fn, "arguments", None):
+                                    entry["function"]["arguments"] += fn.arguments
                     
                     reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
                     if not reasoning and hasattr(delta, "model_extra") and delta.model_extra:
                         reasoning = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
                         
+                    content_val = delta.content
+                    if prefill_closed_think and reasoning:
+                        if not isinstance(reasoning, str):
+                            reasoning = str(reasoning)
+                        content_val = (reasoning + content_val) if isinstance(content_val, str) and content_val else reasoning
+                        reasoning = None
+
                     if reasoning:
                         if not isinstance(reasoning, str):
                             reasoning = str(reasoning)
@@ -435,10 +549,8 @@ async def llm_stream(
                             t_think_start = time.monotonic()
                         think_content.append(reasoning)
                         yield f"data: {json.dumps({'type': 'thinking', 'content': reasoning})}\n\n"
-                    if not delta.content:
+                    if not content_val:
                         continue
-                    
-                    content_val = delta.content
                     if not isinstance(content_val, str):
                         logger.warning("llm_stream expected string for delta.content but got %s: %r", type(content_val), content_val)
                         if isinstance(content_val, dict) and "text" in content_val:
@@ -451,6 +563,7 @@ async def llm_stream(
                     if t_first is None:
                         t_first = time.monotonic()
                     chunk = _CHANNEL_OPEN_RE.sub(_THINK_OPEN, content_val).replace("<channel|>", _THINK_CLOSE)
+                    chunk = _MINIMAX_GLITCH_RE.sub("", chunk)
                     raw_chunks.append(chunk)
                     visible, thinking = _flush(chunk)
                     if thinking:
@@ -476,10 +589,11 @@ async def llm_stream(
                         model, list(create_kwargs), list(fallback), exc,
                     )
                     create_kwargs = fallback
-                    _MODEL_CREATE_KWARGS_CACHE[model] = dict(fallback)
+                    _MODEL_CREATE_KWARGS_CACHE[api_model] = dict(fallback)
                     finish_reason, in_think, tag_buf, t_first, t_think_start = None, False, "", None, None
                     raw_chunks.clear()
                     think_content.clear()
+                    tool_calls_acc.clear()
                     continue
                 is_rl = _is_rate_limit(exc)
                 if transient_retries == 0 and not full_content:
@@ -488,6 +602,7 @@ async def llm_stream(
                     finish_reason, in_think, tag_buf, t_first, t_think_start = None, False, "", None, None
                     raw_chunks.clear()
                     think_content.clear()
+                    tool_calls_acc.clear()
                     await asyncio.sleep(1.5 if is_rl else 0.6)
                     continue
                 last_exc = exc
@@ -539,3 +654,5 @@ async def llm_stream(
         result["finish_reason"] = finish_reason
         result["ttfs_ms"] = round(ttft * 1000)
         result["total_ms"] = round((now - t_start) * 1000)
+        if tool_calls_acc:
+            result["tool_calls"] = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]

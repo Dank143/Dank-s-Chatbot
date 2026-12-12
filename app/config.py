@@ -15,6 +15,7 @@ ENV_PATH: Path = PROJECT_ROOT / ".env"
 SYSTEM_PROMPT_PATH: Path = PROJECT_ROOT / ".system_prompt"
 PERSONAS_DIR: Path = PROJECT_ROOT / "personas"
 CONFIG_STAT_TTL_SECONDS: float = 5.0
+_ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class ProviderApiConfig(TypedDict):
@@ -27,8 +28,10 @@ class ProviderApiConfig(TypedDict):
 class ModelConfig(TypedDict, total=False):
     """The model metadata consumed by provider selection and the UI."""
     id: str
+    api_id: str
     name: str
     icon: str
+    tier: str
     description: str
     reasoning: str
     stats: dict[str, int]
@@ -54,6 +57,43 @@ ENV_KEY_BY_PROVIDER: dict[str, str] = {
 }
 
 
+def resolve_api_model(model_id: str | None) -> str:
+    """Strip any `::Display Name` UI suffix to return the upstream provider model ID."""
+    if not model_id:
+        return ""
+    return str(model_id).split("::", 1)[0]
+
+
+def _normalize_model_list(raw_list: Any) -> list[ModelConfig]:
+    """Disambiguate duplicate model IDs within a list via `<api_id>::<name>`."""
+    if not isinstance(raw_list, list):
+        return []
+    counts: dict[str, int] = {}
+    for item in raw_list:
+        if isinstance(item, dict) and item.get("id"):
+            base_id = resolve_api_model(str(item["id"]))
+            counts[base_id] = counts.get(base_id, 0) + 1
+    normalized: list[ModelConfig] = []
+    seen_keys: set[str] = set()
+    for idx_num, item in enumerate(raw_list):
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        base_id = resolve_api_model(str(item["id"]))
+        entry: ModelConfig = cast(ModelConfig, dict(item))
+        entry["api_id"] = base_id
+        if counts.get(base_id, 0) > 1:
+            suffix = str(item.get("name") or idx_num).strip()
+            ui_id = f"{base_id}::{suffix}"
+            if ui_id in seen_keys:
+                ui_id = f"{ui_id}#{idx_num}"
+            entry["id"] = ui_id
+        else:
+            entry["id"] = base_id
+        seen_keys.add(entry["id"])
+        normalized.append(entry)
+    return normalized
+
+
 def load_config() -> ConfigData:
     """Return cached config.yaml, re-reading only when the file's mtime changes."""
     global _config_cache, _config_mtime, _config_checked, _yaml_nim_key, _yaml_cloudflare_key, _model_index
@@ -66,33 +106,42 @@ def load_config() -> ConfigData:
                 loaded_config = yaml.safe_load(config_file)
             if not isinstance(loaded_config, dict):
                 raise ValueError("config.yaml must contain a top-level mapping.")
+            mcp_config = loaded_config.get("mcp")
+            if isinstance(mcp_config, dict) and isinstance(mcp_config.get("user_email"), str):
+                mcp_config["user_email"] = _ENV_REF_RE.sub(
+                    lambda match: os.environ.get(match.group(1), ""),
+                    mcp_config["user_email"],
+                )
             _config_cache = loaded_config
             _config_mtime = mtime
             _yaml_nim_key = _config_cache.get("api_nim", {}).get("key", "")
             # _yaml_ollama_key = _config_cache.get("api_ollama", {}).get("key", "")
             _yaml_cloudflare_key = _config_cache.get("api_cloudflare", {}).get("key", "")
+            _config_cache["models_production"] = _normalize_model_list(_config_cache.get("models_production", []))
+            for provider in PROVIDERS:
+                _config_cache[f"models_{provider}"] = _normalize_model_list(_config_cache.get(f"models_{provider}", []))
             # Rebuild the model index on config reload.
             idx: dict[str, tuple[str, ModelConfig]] = {}
-            if bool(_config_cache.get("defaults", {}).get("experimental", False)):
-                exp_models = _config_cache.get("models_experimental", [])
-                for model in exp_models if isinstance(exp_models, list) else []:
-                    if not isinstance(model, dict):
-                        continue
-                    model_entry: ModelConfig = model
+            if bool(_config_cache.get("defaults", {}).get("production", False)):
+                for model_entry in _config_cache.get("models_production", []):
                     mid = model_entry.get("id")
                     if mid:
                         idx[mid] = ("nim", model_entry)
+                        api_id = model_entry.get("api_id") or resolve_api_model(mid)
+                        if api_id and api_id not in idx:
+                            idx[api_id] = ("nim", model_entry)
             else:
                 for provider in PROVIDERS:
-                    configured_models = _config_cache.get(f"models_{provider}", [])
-                    for model in configured_models if isinstance(configured_models, list) else []:
-                        if not isinstance(model, dict):
-                            continue
-                        model_entry: ModelConfig = model
+                    for model_entry in _config_cache.get(f"models_{provider}", []):
                         mid = model_entry.get("id")
                         if mid:
                             idx[mid] = (provider, model_entry)
+                            api_id = model_entry.get("api_id") or resolve_api_model(mid)
+                            if api_id and api_id not in idx:
+                                idx[api_id] = (provider, model_entry)
             _model_index = idx
+        if SYSTEM_PROMPT_PATH.exists():
+            _config_cache.setdefault("defaults", {})["system_prompt"] = SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
     # Env keys override YAML keys; fall back to YAML if env is unset.
     env_nim = os.environ.get("NVIDIA_API_KEY", "")
     _config_cache.setdefault("api_nim", {})["key"] = env_nim or _yaml_nim_key
@@ -103,8 +152,6 @@ def load_config() -> ConfigData:
     _config_cache.setdefault("api_cloudflare", {})["key"] = env_cloudflare or _yaml_cloudflare_key
     env_cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
     _config_cache.setdefault("api_cloudflare", {})["account_id"] = env_cf_account
-    if SYSTEM_PROMPT_PATH.exists():
-        _config_cache.setdefault("defaults", {})["system_prompt"] = SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
     return _config_cache
 
 
@@ -143,13 +190,37 @@ def provider_api(provider: str) -> ProviderApiConfig:
 def provider_models(provider: str) -> list[ModelConfig]:
     """Return the model list for the given provider."""
     cfg = load_config()
-    if bool(cfg.get("defaults", {}).get("experimental", False)):
+    if bool(cfg.get("defaults", {}).get("production", False)):
         if provider != "nim":
             return []
-        exp = cfg.get("models_experimental", [])
-        return list(cast(list[ModelConfig], exp)) if isinstance(exp, list) else []
+        prod = cfg.get("models_production", [])
+        return list(cast(list[ModelConfig], prod)) if isinstance(prod, list) else []
     models = cfg.get(f"models_{provider}", [])
     return list(cast(list[ModelConfig], models)) if isinstance(models, list) else []
+
+
+def is_production(cfg: ConfigData | None = None) -> bool:
+    """Return True when production mode is enabled in defaults."""
+    data = cfg if cfg is not None else load_config()
+    return bool(data.get("defaults", {}).get("production", False))
+
+
+def production_model_ids(cfg: ConfigData | None = None) -> list[str]:
+    """Return ordered distinct upstream API model IDs from models_production."""
+    data = cfg if cfg is not None else load_config()
+    prod = data.get("models_production", [])
+    if not isinstance(prod, list):
+        return []
+    seen: set[str] = set()
+    distinct: list[str] = []
+    for m in prod:
+        if not isinstance(m, dict):
+            continue
+        mid = resolve_api_model(m.get("api_id") or m.get("id"))
+        if mid and mid not in seen:
+            seen.add(mid)
+            distinct.append(mid)
+    return distinct
 
 
 def provider_default_model(provider: str) -> str:
@@ -157,22 +228,27 @@ def provider_default_model(provider: str) -> str:
     cfg = load_config()
     models = provider_models(provider)
     defaults = cfg.get("default_model", {})
-    if isinstance(defaults, dict):
-        return defaults.get(provider) or (models[0]["id"] if models else "")
+    raw_default = defaults.get(provider) if isinstance(defaults, dict) else None
+    if raw_default and models:
+        for m in models:
+            if m.get("id") == raw_default or m.get("api_id") == raw_default:
+                return m["id"]
+    if raw_default:
+        return str(raw_default)
     return (models[0]["id"] if models else "")
 
 
 def provider_for_model(model_id: str) -> str:
     """Determine which provider a model belongs to. Falls back to 'nim'."""
     load_config()  # ensure index is fresh
-    entry = _model_index.get(model_id)
+    entry = _model_index.get(model_id) or _model_index.get(resolve_api_model(model_id))
     return entry[0] if entry else "nim"
 
 
 def provider_model_info(model_id: str) -> ModelConfig | None:
     """Return the model entry from config.yaml for the given model id."""
     load_config()  # ensure index is fresh
-    entry = _model_index.get(model_id)
+    entry = _model_index.get(model_id) or _model_index.get(resolve_api_model(model_id))
     return entry[1] if entry else None
 
 

@@ -1,11 +1,12 @@
 import { $, state, USAGE_CREDIT_MAX, ensureUsageCreditsCurrent, setAutoSearchDetect, setAutoScroll, setProvider, PROVIDER_UI_CONFIG } from './state.js';
 import { api } from './api.js';
-import { loadModels } from './models.js?v=1.3';
+import { loadModels } from './models.js';
 
 const USAGE_CREDIT_ROWS = [
   { key: 'gpt', label: 'GPT', icon: 'openai.png', monochrome: true },
   { key: 'claude', label: 'Claude', icon: 'claude.png', monochrome: false },
   { key: 'gemini', label: 'Gemini', icon: 'gemini.png', monochrome: false },
+  { key: 'nemotron', label: 'Nemotron', icon: 'nvidia.png', monochrome: false },
 ];
 
 function usageRingColor(remainingPct) {
@@ -30,7 +31,7 @@ export function renderUsageCredits() {
     return `
       <div class="usage-credit-row">
         <div class="usage-credit-left">
-          <img${iconClass} src="/icon/${icon}" width="15" height="15" alt="${label}" />
+          <img${iconClass} src="/icon/LLM/${icon}" width="15" height="15" alt="${label}" />
           <span class="usage-credit-name">${label}</span>
         </div>
         <span class="usage-credit-count">${used.toLocaleString()}/${USAGE_CREDIT_MAX.toLocaleString()} (credit)</span>
@@ -103,12 +104,12 @@ export async function openSettings() {
     keyInput.placeholder = config.keyPlaceholder;
 
     const data = await api(`/settings?provider=${state.provider}`);
-    state.experimental = Boolean(data.experimental);
+    state.production = Boolean(data.production);
     const providersSection = $('settingsProvidersSection');
-    if (providersSection) providersSection.style.display = state.experimental ? 'none' : '';
+    if (providersSection) providersSection.style.display = state.production ? 'none' : '';
     const usageCreditSection = $('usageCreditSection');
-    if (usageCreditSection) usageCreditSection.style.display = state.experimental ? '' : 'none';
-    if (state.experimental) renderUsageCredits();
+    if (usageCreditSection) usageCreditSection.style.display = state.production ? '' : 'none';
+    if (state.production) renderUsageCredits();
     $('baseUrlInput').value = data.base_url || '';
     if ($('accountIdInput')) $('accountIdInput').value = data.account_id || '';
     $('accountIdContainer').style.display = config.showAccountId ? '' : 'none';

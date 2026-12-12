@@ -318,7 +318,7 @@ body.context-menu-open .chat-item.menu-open:not(.active) { background: transpare
   cursor: pointer;
   z-index: 4;
   transition: all var(--transition);
-  box-shadow: 0 2px 8px var(--shadow);
+  box-shadow: var(--shadow);
 }
 
 .retry-duo-btn:hover {
@@ -436,8 +436,60 @@ body.context-menu-open .chat-item.menu-open:not(.active) { background: transpare
 }
 .api-key-warning button:hover { color: #fffaaa; }
 
+/* ── Thinking mode warning (top-center overlay) ───────────────────── */
+.think-mode-warning {
+  position: absolute;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 29;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: max-content;
+  max-width: calc(100% - 48px);
+  padding: 9px 16px;
+  background: rgba(34, 27, 16, 0.92);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 12px;
+  color: #fef3c7;
+  font-size: 13.5px;
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.28),
+    0 0 0 1px rgba(245, 158, 11, 0.1);
+  animation: warnDrop 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+html.light .think-mode-warning {
+  background: rgba(255, 251, 235, 0.96);
+  border-color: rgba(217, 119, 6, 0.32);
+  color: #78350f;
+  box-shadow:
+    0 8px 24px rgba(180, 83, 9, 0.12),
+    0 2px 6px rgba(0, 0, 0, 0.06);
+}
+.think-mode-warning.hiding {
+  animation: warnLift 0.35s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+.think-mode-warning svg {
+  flex-shrink: 0;
+  color: #f59e0b;
+  padding: 4px;
+  background: rgba(245, 158, 11, 0.16);
+  border-radius: 50%;
+  box-sizing: content-box;
+}
+html.light .think-mode-warning svg {
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.15);
+}
+.think-mode-warning span { text-align: center; line-height: 1.4; }
+
 /* ── Topbar ───────────────────────────────────────────────────────── */
 .topbar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -486,6 +538,50 @@ body.context-menu-open .chat-item.menu-open:not(.active) { background: transpare
 }
 
 .topbar-right { display: flex; gap: 4px; align-items: center; }
+
+.icon-btn.think-topbar-badge {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: auto;
+  height: 22px;
+  padding: 0 9px;
+  gap: 5px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  border-radius: 999px;
+  animation: thinkBadgePop 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.icon-btn.think-topbar-badge:hover {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+html.light .icon-btn.think-topbar-badge {
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(217, 119, 6, 0.3);
+}
+html.light .icon-btn.think-topbar-badge:hover {
+  background: rgba(245, 158, 11, 0.22);
+  color: #b45309;
+}
+@keyframes thinkBadgePop {
+  from { opacity: 0; transform: translate(-50%, 6px) scale(0.85); }
+  to   { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+.icon-btn.think-topbar-badge.hiding {
+  animation: thinkBadgeOut 0.22s cubic-bezier(0.4, 0, 1, 1) forwards;
+  pointer-events: none;
+}
+@keyframes thinkBadgeOut {
+  from { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  to   { opacity: 0; transform: translate(-50%, -6px) scale(0.85); }
+}
 
 /* ── Tips hover popup ─────────────────────────────────────────────── */
 .tips-wrap { position: relative; display: flex; align-items: center; }
@@ -551,7 +647,7 @@ body.context-menu-open .chat-item.menu-open:not(.active) { background: transpare
   gap: 20px;
   overflow-y: auto;
   text-align: center;
-  padding-top: clamp(222px, 18vh, 190px);
+  padding-top: clamp(150px, 24vh, 240px);
 }
 #welcomeGreeting {
   font-size: 28px;

@@ -5,7 +5,7 @@ import re
 import logging
 from datetime import datetime
 
-from app.config import load_config
+from app.config import production_model_ids, is_production, load_config
 from app.llm import race_models, get_client, provider_create_kwargs
 from .cache import get_cached_config
 
@@ -66,6 +66,14 @@ async def _rewrite_query(raw: str, context: str = "") -> dict:
             return None
 
     cfg = await get_cached_config(load_config)
+    if is_production(cfg):
+        prod_ids = production_model_ids(cfg)
+        if prod_ids:
+            client = get_client("nim")
+            tasks = [(asyncio.create_task(_fetch(client, mid, "nim")), mid) for mid in prod_ids]
+            res = await race_models(tasks=tasks, timeout=2.5, logger=_log, task_name="query rewrite")
+            return res if res else {"query": raw, "intent": "general", "entity": ""}
+
     rewrite_models = cfg.get("rewrite_model", {})
     nim_model = rewrite_models.get("nim")
     # ollama_model = rewrite_models.get("ollama")  # Legacy: Ollama Cloud disabled

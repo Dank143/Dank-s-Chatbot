@@ -1,10 +1,11 @@
+import asyncio
 import json
 import logging
 import math
 import re
 import sqlite3
 
-from app.config import load_config, provider_for_model
+from app.config import is_production, load_config, provider_for_model, resolve_api_model
 from app.database import db_execute
 from app.llm import get_client, parse_attachments, provider_create_kwargs
 from app.search.embedder import embed_texts
@@ -80,17 +81,19 @@ async def index_chat_documents(chat_id: str, history: list[dict]) -> None:
     overlap_chars = max(0, min(chunk_chars // 2, int(defaults.get("document_chunk_overlap_chars", 200))))
     pending: list[tuple[str, str, str, int, int, str]] = []
 
+    existing_rows = await db_execute(
+        "SELECT DISTINCT message_id, document_index FROM document_chunks WHERE chat_id=?",
+        (chat_id,),
+        fetch="all",
+    )
+    indexed_docs = {(row["message_id"], row["document_index"]) for row in existing_rows}
+
     for message in history:
         if message["role"] != "user" or not message.get("id") or not message.get("attachments"):
             continue
         attachments = parse_attachments(message["attachments"])
         for document_index, document in enumerate(attachments["documents"]):
-            exists = await db_execute(
-                "SELECT 1 FROM document_chunks WHERE message_id=? AND document_index=? LIMIT 1",
-                (message["id"], document_index),
-                fetch="one",
-            )
-            if exists:
+            if (message["id"], document_index) in indexed_docs:
                 continue
             name = str(document.get("name") or "uploaded document")
             text = str(document.get("text") or "")
@@ -167,8 +170,21 @@ async def retrieve_document_context(
         for row in rows:
             chunk_terms = {term.lower() for term in _WORD_RE.findall(row["content"])}
             score = len(query_terms & chunk_terms) / max(1, len(query_terms))
-            if score > 0:
-                scored.append((score, row))
+            scored.append((score, row))
+
+    # Give a mild recency boost to documents from the latest user message with attachments.
+    latest_doc_msg_id = None
+    for message in reversed(history):
+        if message.get("role") == "user" and message.get("attachments"):
+            att = parse_attachments(message["attachments"])
+            if att["documents"]:
+                latest_doc_msg_id = message.get("id")
+                break
+    if latest_doc_msg_id and scored:
+        scored = [
+            (score + (0.15 if row.get("message_id") == latest_doc_msg_id else 0.0), row)
+            for score, row in scored
+        ]
 
     scored.sort(key=lambda item: item[0], reverse=True)
     if _WHOLE_DOCUMENT_RE.search(query):
@@ -189,7 +205,21 @@ async def retrieve_document_context(
             if (row["message_id"], row["document_index"], row["chunk_index"]) not in chosen_ids
         )
     else:
-        chosen = [row for _, row in scored[:limit]]
+        chosen = []
+        seen_docs: set[tuple[str | None, int]] = set()
+        seen_chunks: set[tuple[str | None, int, int]] = set()
+        # Guarantee at least one chunk per distinct document so multi-file uploads are never invisible.
+        for _, row in scored:
+            doc_key = (row.get("message_id"), row["document_index"])
+            if doc_key not in seen_docs:
+                seen_docs.add(doc_key)
+                chosen.append(row)
+                seen_chunks.add((row.get("message_id"), row["document_index"], row["chunk_index"]))
+        for _, row in scored[:max(limit, 32)]:
+            chunk_key = (row.get("message_id"), row["document_index"], row["chunk_index"])
+            if chunk_key not in seen_chunks:
+                chosen.append(row)
+                seen_chunks.add(chunk_key)
 
     selected: list[str] = []
     used_tokens = 0
@@ -243,37 +273,73 @@ async def update_history_summary(
         return summary, summary_msg_id
 
     config = load_config()
-    summary_models = config.get("compact_model", {})
-    summary_model = summary_models.get(provider_for_model(model)) or model
-    summary_provider = provider_for_model(summary_model)
-    client = get_client(summary_provider)
     new_messages: list[str] = []
     for message in older:
         content = message["content"]
         if message["role"] == "assistant":
             content = re.sub(r"<think>.*?</think>\n?", "", content, flags=re.DOTALL)
         new_messages.append(f"{message['role'].upper()}: {content.strip()}")
-    response = await client.chat.completions.create(
-        model=summary_model,
-        messages=[
-            {"role": "system", "content": _HISTORY_SUMMARY_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"Existing history summary:\n{summary or '(none)'}\n\n"
-                    "New older conversation turns:\n"
-                    + "\n".join(new_messages)
-                ),
-            },
-        ],
-        temperature=0.2,
-        max_tokens=1200,
-        **provider_create_kwargs(summary_provider, model=summary_model),
-    )
-    updated_summary = response.choices[0].message.content
-    if not updated_summary or not updated_summary.strip():
-        raise ValueError("History summary model returned an empty summary")
-    summary = updated_summary.strip()
+    summary_messages = [
+        {"role": "system", "content": _HISTORY_SUMMARY_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Existing history summary:\n{summary or '(none)'}\n\n"
+                "New older conversation turns:\n"
+                + "\n".join(new_messages)
+            ),
+        },
+    ]
+
+    if is_production(config):
+        candidates = [
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        ]
+        updated_summary = None
+        last_exc: Exception | None = None
+        client = get_client("nim")
+        for idx, candidate in enumerate(candidates):
+            try:
+                response = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=candidate,
+                        messages=summary_messages,
+                        temperature=0.2,
+                        max_tokens=1200,
+                        **provider_create_kwargs("nim", model=candidate),
+                    ),
+                    timeout=15.0,
+                )
+                text = response.choices[0].message.content
+                if text and text.strip():
+                    updated_summary = text.strip()
+                    break
+            except Exception as exc:
+                last_exc = exc
+                _log.warning("Production compact model %s failed (%d/%d): %s", candidate, idx + 1, len(candidates), exc)
+        if not updated_summary:
+            if last_exc is not None:
+                raise last_exc
+            raise ValueError("History summary model returned an empty summary")
+    else:
+        summary_models = config.get("compact_model", {})
+        summary_model = resolve_api_model(summary_models.get(provider_for_model(model)) or model)
+        summary_provider = provider_for_model(summary_model)
+        client = get_client(summary_provider)
+        response = await client.chat.completions.create(
+            model=summary_model,
+            messages=summary_messages,
+            temperature=0.2,
+            max_tokens=1200,
+            **provider_create_kwargs(summary_provider, model=summary_model),
+        )
+        raw_summary = response.choices[0].message.content
+        if not raw_summary or not raw_summary.strip():
+            raise ValueError("History summary model returned an empty summary")
+        updated_summary = raw_summary.strip()
+    summary = updated_summary
     summary_msg_id = older[-1]["id"]
     return summary, summary_msg_id
 

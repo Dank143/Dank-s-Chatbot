@@ -1,21 +1,14 @@
 import './speech.js';
 import { loadTheme } from './theme.js';
-import { loadModels, loadPersonas } from './models.js?v=1.3';
-import { loadChats, showWelcome, openChat } from './chat.js?v=1.1';
-import { setupEventListeners } from './events.js?v=1.1';
-import { copyCode, copyMessage, editMessage, retryMessage, retryDuoMessage, downloadCode } from './messages.js?v=1.2';
+import { loadModels, loadPersonas } from './models.js';
+import { loadChats, showWelcome, openChat } from './chat.js';
+import { setupEventListeners } from './events.js';
+import { registerChatActions } from './messages.js';
 import { ChatSearchModal } from './search.js';
 import { state } from './state.js';
 
-// Expose handlers for inline onclick= attributes
-window.copyCode     = copyCode;
-window.copyMessage  = copyMessage;
-window.editMessage  = editMessage;
-window.retryMessage = retryMessage;
-window.retryDuoMessage = retryDuoMessage;
-window.downloadCode = downloadCode;
-
 async function init() {
+  registerChatActions({ openChat, loadChats });
   loadTheme();
   fetch('/api/warmup', { method: 'POST' }).catch(() => {});
   const [, , , bootRes] = await Promise.all([loadModels(), loadPersonas(), loadChats(), fetch('/api/boot-id').then(r => r.json())]);

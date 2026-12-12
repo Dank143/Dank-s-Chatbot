@@ -1,4 +1,4 @@
-import { state, $, dropdownList, dropdownBackdrop, modelSearch, modelSelectorLbl, modelSelectorBtn, personaSelectorLbl, personaDropdownList, personaDropdownBackdrop, escHtml, setProvider, setReasoningEffort, isVisionMultiplierModel, updateSendBtn, PROVIDERS, getProviderModels, getModelProvider, providerHasKey } from './state.js';
+import { state, $, dropdownList, dropdownBackdrop, modelSearch, modelSelectorLbl, modelSelectorBtn, personaSelectorLbl, personaDropdownList, personaDropdownBackdrop, escHtml, setProvider, setReasoningEffort, getModelTierInfo, updateSendBtn, PROVIDERS, getProviderModels, getModelProvider, providerHasKey } from './state.js';
 import { api } from './api.js';
 
 const PROVIDER_NAMES = {
@@ -15,11 +15,16 @@ const ICON_PROVIDER_NAMES = {
 };
 const MONOCHROME_ICONS = new Set(['openai.png', 'ollama.png', 'groq.png', 'zai.png', 'reflection.png', 'moonshot.png',]);
 
-// Resolve a model object from any of the provider lists by its id.
+// Resolve a model object from any of the provider lists by its exact id (with api_id fallback for legacy rows).
 export function findModelById(id) {
   if (!id) return null;
   for (const provider of PROVIDERS) {
     const model = getProviderModels(provider).find((item) => item.id === id);
+    if (model) return model;
+  }
+  const baseId = String(id).split('::')[0];
+  for (const provider of PROVIDERS) {
+    const model = getProviderModels(provider).find((item) => (item.api_id || item.id.split('::')[0]) === baseId);
     if (model) return model;
   }
   return null;
@@ -55,7 +60,7 @@ function badgeLabel(model, fallbackId) {
 function badgeInner(icon, label, imgPx) {
   const iconClass = MONOCHROME_ICONS.has(icon) ? ' class="provider-icon-monochrome"' : '';
   return icon
-    ? `<img${iconClass} src="/icon/${icon}" width="${imgPx}" height="${imgPx}" alt="${label}" style="object-fit:contain;display:block" onerror="this.outerHTML='${label}'">`
+    ? `<img${iconClass} src="/icon/LLM/${icon}" width="${imgPx}" height="${imgPx}" alt="${label}" style="object-fit:contain;display:block" onerror="this.outerHTML='${label}'">`
     : label;
 }
 
@@ -72,10 +77,11 @@ function applyBadge(badgeEl, m) {
   badgeEl.innerHTML = badgeInner(icon, badgeLabel(m, m.id), 11);
 }
 
-export function badgeHtml(modelId, size) {
-  const model = findModelById(modelId);
+export function badgeHtml(modelOrId, size) {
+  const model = (modelOrId && typeof modelOrId === 'object') ? modelOrId : findModelById(modelOrId);
+  const fallbackId = (modelOrId && typeof modelOrId === 'object') ? modelOrId.id : modelOrId;
   const icon = model?.icon || null;
-  const label = badgeLabel(model, modelId);
+  const label = badgeLabel(model, fallbackId);
   const fs = Math.round(size * 0.38);
   const inner = badgeInner(icon, label, Math.round(size * 0.65));
   const bg = icon ? 'transparent' : '#06b6d4';
@@ -89,7 +95,7 @@ const EFFORT_MULTIPLIER_TAGS = { low: '(x1.0)', medium: '(x1.5)', high: '(x2.0)'
 
 function formatEffortLabel(effort) {
   const base = EFFORT_LABELS[effort] || EFFORT_LABELS.low;
-  if (!state.experimental) return base;
+  if (!state.production) return base;
   const mult = EFFORT_MULTIPLIER_TAGS[effort] || EFFORT_MULTIPLIER_TAGS.low;
   return `${base} ${mult}`;
 }
@@ -129,6 +135,15 @@ export function updateDuoModelLabel() {
   applyBadge($('duoModelSelectorBadge'), m);
 }
 
+let _scrollbarRaf = null;
+function scheduleModelDropdownScrollbar() {
+  if (_scrollbarRaf) return;
+  _scrollbarRaf = requestAnimationFrame(() => {
+    _scrollbarRaf = null;
+    updateModelDropdownScrollbar();
+  });
+}
+
 function updateModelDropdownScrollbar() {
   const dropdown = $('modelDropdown');
   const track = $('modelDropdownScrollbar');
@@ -151,6 +166,87 @@ function updateModelDropdownScrollbar() {
   thumb.style.top = `${thumbRange * dropdownList.scrollTop / scrollRange}px`;
 }
 
+function getProductionScrollStops() {
+  const scrollRange = Math.max(0, dropdownList.scrollHeight - dropdownList.clientHeight);
+  if (scrollRange <= 1) return [0];
+  const items = dropdownList.children;
+  if (items.length <= 6) return [0, scrollRange];
+  const baseTop = items[0].offsetTop;
+  const stops = [];
+  for (let i = 0; i <= items.length - 6; i += 6) {
+    stops.push(Math.min(scrollRange, Math.max(0, items[i].offsetTop - baseTop)));
+  }
+  if (stops[stops.length - 1] < scrollRange - 1) {
+    stops.push(scrollRange);
+  }
+  return stops;
+}
+
+function nearestStopIndex(stops, scrollTop) {
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < stops.length; i++) {
+    const dist = Math.abs(stops[i] - scrollTop);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function snapProductionScroll(rawScrollTop) {
+  const stops = getProductionScrollStops();
+  return stops[nearestStopIndex(stops, rawScrollTop)] ?? 0;
+}
+
+let _scrollAnimRaf = null;
+let _scrollAnimTarget = null;
+
+function cancelDropdownScrollAnim() {
+  if (_scrollAnimRaf !== null) {
+    cancelAnimationFrame(_scrollAnimRaf);
+    _scrollAnimRaf = null;
+  }
+  _scrollAnimTarget = null;
+}
+
+function animateDropdownScrollTo(targetTop, durationMs = 340) {
+  const maxScroll = Math.max(0, dropdownList.scrollHeight - dropdownList.clientHeight);
+  const clamped = Math.max(0, Math.min(maxScroll, targetTop));
+  const startTop = dropdownList.scrollTop;
+  if (Math.abs(clamped - startTop) < 0.5) {
+    cancelDropdownScrollAnim();
+    dropdownList.scrollTop = clamped;
+    updateModelDropdownScrollbar();
+    return;
+  }
+
+  if (_scrollAnimRaf !== null) {
+    cancelAnimationFrame(_scrollAnimRaf);
+  }
+  _scrollAnimTarget = clamped;
+  const startTime = performance.now();
+
+  const tick = (now) => {
+    const t = Math.min(1, (now - startTime) / durationMs);
+    const eased = t < 0.5
+      ? 4 * t * t * t
+      : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    dropdownList.scrollTop = startTop + (clamped - startTop) * eased;
+    updateModelDropdownScrollbar();
+    if (t < 1) {
+      _scrollAnimRaf = requestAnimationFrame(tick);
+    } else {
+      dropdownList.scrollTop = clamped;
+      _scrollAnimRaf = null;
+      _scrollAnimTarget = null;
+      updateModelDropdownScrollbar();
+    }
+  };
+  _scrollAnimRaf = requestAnimationFrame(tick);
+}
+
 function initModelDropdownScrollbar() {
   const track = $('modelDropdownScrollbar');
   if (!track || track.dataset.bound) return;
@@ -158,13 +254,57 @@ function initModelDropdownScrollbar() {
 
   let dragStartY = null;
   let dragStartScroll = 0;
-  dropdownList.addEventListener('scroll', updateModelDropdownScrollbar, { passive: true });
-  window.addEventListener('resize', updateModelDropdownScrollbar);
+  let wheelAccum = 0;
+  let wheelResetTimer = null;
+  let lastTrackpadStepAt = 0;
+
+  const handleProductionWheel = (event) => {
+    if (!state.production) return;
+    const stops = getProductionScrollStops();
+    if (stops.length <= 1 || event.deltaY === 0) return;
+    event.preventDefault();
+
+    const isDiscreteWheel = event.deltaMode !== 0 || Math.abs(event.deltaY) >= 50;
+    let stepDir = 0;
+    if (isDiscreteWheel) {
+      wheelAccum = 0;
+      stepDir = event.deltaY > 0 ? 1 : -1;
+    } else {
+      const now = performance.now();
+      if (now - lastTrackpadStepAt < 140) return;
+      wheelAccum += event.deltaY;
+      clearTimeout(wheelResetTimer);
+      wheelResetTimer = setTimeout(() => { wheelAccum = 0; }, 160);
+      if (Math.abs(wheelAccum) >= 40) {
+        stepDir = wheelAccum > 0 ? 1 : -1;
+        wheelAccum = 0;
+        lastTrackpadStepAt = now;
+      }
+    }
+
+    if (stepDir !== 0) {
+      const basisTop = _scrollAnimTarget !== null ? _scrollAnimTarget : dropdownList.scrollTop;
+      const curIdx = nearestStopIndex(stops, basisTop);
+      const nextIdx = Math.max(0, Math.min(stops.length - 1, curIdx + stepDir));
+      hideModelHoverCard();
+      animateDropdownScrollTo(stops[nextIdx]);
+    }
+  };
+
+  dropdownList.addEventListener('wheel', handleProductionWheel, { passive: false });
+  track.addEventListener('wheel', handleProductionWheel, { passive: false });
+  dropdownList.addEventListener('scroll', scheduleModelDropdownScrollbar, { passive: true });
+  window.addEventListener('resize', scheduleModelDropdownScrollbar);
+  let dragThumbRange = 0;
+  let dragScrollRange = 0;
   track.addEventListener('pointerdown', event => {
     const thumb = track.firstElementChild;
     if (event.target === thumb) {
+      cancelDropdownScrollAnim();
       dragStartY = event.clientY;
       dragStartScroll = dropdownList.scrollTop;
+      dragThumbRange = track.clientHeight - thumb.offsetHeight;
+      dragScrollRange = dropdownList.scrollHeight - dropdownList.clientHeight;
       track.setPointerCapture(event.pointerId);
       event.preventDefault();
       return;
@@ -172,48 +312,83 @@ function initModelDropdownScrollbar() {
 
     const bounds = track.getBoundingClientRect();
     const position = Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height));
-    dropdownList.scrollTop = position * dropdownList.scrollHeight - dropdownList.clientHeight / 2;
-  });
-  track.addEventListener('pointermove', event => {
-    if (dragStartY === null) return;
-    const thumb = track.firstElementChild;
-    const thumbRange = track.clientHeight - thumb.offsetHeight;
-    const scrollRange = dropdownList.scrollHeight - dropdownList.clientHeight;
-    if (thumbRange > 0) {
-      dropdownList.scrollTop = dragStartScroll + (event.clientY - dragStartY) * scrollRange / thumbRange;
+    const rawTarget = position * dropdownList.scrollHeight - dropdownList.clientHeight / 2;
+    if (state.production) {
+      animateDropdownScrollTo(snapProductionScroll(rawTarget));
+    } else {
+      dropdownList.scrollTop = rawTarget;
     }
   });
-  const stopDragging = () => { dragStartY = null; };
+  track.addEventListener('pointermove', event => {
+    if (dragStartY === null || dragThumbRange <= 0) return;
+    dropdownList.scrollTop = dragStartScroll + (event.clientY - dragStartY) * dragScrollRange / dragThumbRange;
+  });
+  const stopDragging = () => {
+    if (dragStartY === null) return;
+    dragStartY = null;
+    if (state.production) {
+      animateDropdownScrollTo(snapProductionScroll(dropdownList.scrollTop), 240);
+    }
+  };
   track.addEventListener('pointerup', stopDragging);
   track.addEventListener('pointercancel', stopDragging);
 }
 
-function hideModelHoverCard() {
+const HOVER_CARD_DELAY_MS = 500;
+let _hoverCardTimer = null;
+
+function hideModelHoverCard(immediate = false) {
+  if (_hoverCardTimer !== null) {
+    clearTimeout(_hoverCardTimer);
+    _hoverCardTimer = null;
+  }
   const card = $('modelHoverCard');
-  if (card) card.style.display = 'none';
+  if (!card) return;
+  if (immediate) {
+    card.style.transition = 'none';
+    card.classList.remove('visible');
+    void card.offsetWidth;
+    card.style.transition = '';
+  } else {
+    card.classList.remove('visible');
+  }
+}
+
+function scheduleModelHoverCard(model, itemEl) {
+  hideModelHoverCard();
+  if (!state.production) return;
+  _hoverCardTimer = setTimeout(() => {
+    _hoverCardTimer = null;
+    const dropdown = $('modelDropdown');
+    if (!itemEl.isConnected || !dropdown || dropdown.style.display === 'none') return;
+    showModelHoverCard(model, itemEl);
+  }, HOVER_CARD_DELAY_MS);
 }
 
 function showModelHoverCard(model, itemEl) {
-  if (!state.experimental) return;
+  if (!state.production) return;
   const card = $('modelHoverCard');
   const dropdown = $('modelDropdown');
   if (!card || !dropdown) return;
 
-  const heavy = isVisionMultiplierModel(model.name || model.id);
-  const iconSvg = heavy
-    ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>'
-    : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
+  const tier = getModelTierInfo(model);
+  const iconSvg = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
 
+  card.style.transition = 'none';
+  card.classList.remove('visible');
   card.innerHTML = `
-    <div class="model-hover-tier ${heavy ? 'heavy' : 'light'}">${iconSvg}<span>${heavy ? 'Heavy · Vision' : 'Lightweight · Fast'}</span></div>
-    <div class="model-hover-rate">${heavy ? '2.0× quota' : '1.0× quota'}</div>
-    <div class="model-hover-desc">${heavy ? 'Multimodal (text + image)' : 'Fast everyday tasks'}</div>
+    <div class="model-hover-tier">${iconSvg}<span>${escHtml(tier.label)}</span></div>
+    <div class="model-hover-rate">${escHtml(tier.rateLabel)}</div>
+    <div class="model-hover-desc">${escHtml(tier.desc)}</div>
   `;
   card.style.display = 'flex';
   const dropdownRect = dropdown.getBoundingClientRect();
   const itemRect = itemEl.getBoundingClientRect();
-  card.classList.toggle('opens-left', dropdownRect.right + card.offsetWidth + 16 > window.innerWidth);
+  card.classList.toggle('opens-left', dropdownRect.right + card.offsetWidth + 22 > window.innerWidth);
   card.style.top = `${itemRect.bottom - dropdownRect.top - card.offsetHeight}px`;
+  void card.offsetHeight;
+  card.style.transition = '';
+  card.classList.add('visible');
 }
 
 export function renderDropdownList(models) {
@@ -224,10 +399,11 @@ export function renderDropdownList(models) {
     item.className = 'model-dropup-item' + (m.id === activeModel ? ' selected' : '');
 
     item.innerHTML = `
-      ${badgeHtml(m.id, 18)}
+      ${badgeHtml(m, 18)}
       <span class="model-dropup-item-name">${escHtml(m.name)}</span>
     `;
-    item.addEventListener('pointerenter', () => showModelHoverCard(m, item));
+    item.addEventListener('pointerenter', () => scheduleModelHoverCard(m, item));
+    item.addEventListener('pointerleave', hideModelHoverCard);
     item.addEventListener('click', () => selectModel(m.id));
     frag.appendChild(item);
   });
@@ -237,7 +413,11 @@ export function renderDropdownList(models) {
   }
   dropdownList.innerHTML = '';
   dropdownList.appendChild(frag);
-  hideModelHoverCard();
+  hideModelHoverCard(true);
+  cancelDropdownScrollAnim();
+  if (state.production) {
+    dropdownList.scrollTop = snapProductionScroll(dropdownList.scrollTop);
+  }
   updateModelDropdownScrollbar();
 }
 
@@ -323,7 +503,7 @@ export function updateProviderSelect(prov) {
 }
 
 export function closeDropdown() {
-  hideModelHoverCard();
+  hideModelHoverCard(true);
   dropdownBackdrop.style.display = 'none';
   document.getElementById('modelDropdown').style.display = 'none';
   state._pickingSlot = 'left';
@@ -431,9 +611,26 @@ export function selectPersona(id) {
   }
 }
 
+let _personaWheelCache = null;
+
 export function renderPersonaDropdown() {
   const personas = state.personas || [];
   const selected = personas.find(persona => persona.id === state.selectedPersona) || personas[0];
+  const cacheKey = personas.map(p => p.id).join(',');
+  const displayName = id => id ? id.charAt(0).toUpperCase() + id.slice(1) : '';
+
+  if (_personaWheelCache && _personaWheelCache.key === cacheKey) {
+    const { wheel, sectorPaths, previewPersona } = _personaWheelCache;
+    wheel.dataset.selectedPersona = selected?.id || '';
+    wheel.querySelectorAll('.persona-wheel-sector').forEach(sector => {
+      const active = sector.dataset.persona === selected?.id;
+      sector.classList.toggle('selected', active);
+      sector.setAttribute('aria-pressed', String(active));
+    });
+    previewPersona(selected?.id);
+    return;
+  }
+
   const wheelSize = 640;
   const center = wheelSize / 2;
   const outerRadius = 302;
@@ -443,7 +640,6 @@ export function renderPersonaDropdown() {
   const defaultIndex = Math.max(0, personas.findIndex(persona => persona.id === 'default'));
   const wheelStartAngle = -90 - (defaultIndex + 0.5) * sliceAngle;
   const sectorPaths = new Map();
-  const displayName = id => id ? id.charAt(0).toUpperCase() + id.slice(1) : '';
   const pointAt = (radius, angle) => {
     const radians = angle * Math.PI / 180;
     return [center + radius * Math.cos(radians), center + radius * Math.sin(radians)];
@@ -503,9 +699,9 @@ export function renderPersonaDropdown() {
   };
   wheel.querySelectorAll('.persona-wheel-sector').forEach(sector => {
     sector.addEventListener('pointerenter', () => previewPersona(sector.dataset.persona));
-    sector.addEventListener('pointerleave', () => previewPersona(selected?.id));
+    sector.addEventListener('pointerleave', () => previewPersona(wheel.dataset.selectedPersona));
     sector.addEventListener('focus', () => previewPersona(sector.dataset.persona));
-    sector.addEventListener('blur', () => previewPersona(selected?.id));
+    sector.addEventListener('blur', () => previewPersona(wheel.dataset.selectedPersona));
     sector.addEventListener('click', () => selectPersona(sector.dataset.persona));
     sector.addEventListener('keydown', event => {
       if (event.key === 'Enter' || event.key === ' ') {
@@ -514,6 +710,8 @@ export function renderPersonaDropdown() {
       }
     });
   });
+
+  _personaWheelCache = { key: cacheKey, wheel, sectorPaths, previewPersona };
 }
 
 export function openPersonaDropdown() {
@@ -549,15 +747,15 @@ export async function loadModels() {
   // state.hasKeyOllama = settingsOllama.has_key;  // Legacy: Ollama Cloud disabled
   state.hasKeyCloudflare = settingsCf.has_key;
 
-  const experimental = Boolean(settingsNim.experimental ?? settingsCf.experimental ?? false);
-  state.experimental = experimental;
-  document.getElementById('modelDropdown')?.classList.toggle('no-provider-pill', experimental);
+  const production = Boolean(settingsNim.production ?? settingsCf.production ?? false);
+  state.production = production;
+  document.getElementById('modelDropdown')?.classList.toggle('no-provider-pill', production);
   const settingsProvidersSection = document.getElementById('settingsProvidersSection');
-  if (settingsProvidersSection) settingsProvidersSection.style.display = experimental ? 'none' : '';
+  if (settingsProvidersSection) settingsProvidersSection.style.display = production ? 'none' : '';
   const usageCreditSection = document.getElementById('usageCreditSection');
-  if (usageCreditSection) usageCreditSection.style.display = experimental ? '' : 'none';
+  if (usageCreditSection) usageCreditSection.style.display = production ? '' : 'none';
   const tipsWrap = document.querySelector('.tips-wrap');
-  if (tipsWrap) tipsWrap.style.display = experimental ? 'none' : '';
+  if (tipsWrap) tipsWrap.style.display = production ? 'none' : '';
 
   const hasNim = state.hasKeyNim;
   // const hasOllama = state.hasKeyOllama;  // Legacy: Ollama Cloud disabled
@@ -566,7 +764,7 @@ export async function loadModels() {
   let initialProvider = state.provider;
   if (!hasNim && !hasCloudflare) {
     initialProvider = null;
-  } else if (experimental && hasNim) {
+  } else if (production && hasNim) {
     initialProvider = 'nim';
   } else if (!providerHasKey(initialProvider)) {
     initialProvider = PROVIDERS.find(providerHasKey);

@@ -1,3 +1,5 @@
+from typing import Any
+
 from pydantic import BaseModel
 
 
@@ -45,6 +47,7 @@ class DocumentAttachment(ApiRequest):
     """Extracted text from an uploaded document."""
     name: str
     text: str
+    fileId: str | None = None
 
 
 class SendMessageBody(ApiRequest):
@@ -56,6 +59,8 @@ class SendMessageBody(ApiRequest):
 
     web_search: bool = False
     ai_search_gate: bool = True
+    think_mode: bool = False
+    use_tools: bool | None = None
     client_time: str | None = None
     skip_user_save: bool = False
     duo_side: int = 0
@@ -75,6 +80,8 @@ class RegenerateBody(ApiRequest):
     model: str | None = None
     web_search: bool = False
     ai_search_gate: bool = True
+    think_mode: bool = False
+    use_tools: bool | None = None
     client_time: str | None = None
     overwrite_message_id: str | None = None
     duo_side: int = 0
@@ -89,6 +96,15 @@ class VerifyKeyBody(ApiRequest):
     key: str
     base_url: str
     account_id: str | None = None
+
+
+class McpExecuteBody(ApiRequest):
+    """Approved or cancelled write-tool call sent from the UI approval card."""
+    name: str
+    args: dict[str, Any] = {}
+    message_id: str | None = None
+    call_id: str | None = None
+    cancel: bool = False
 
 
 class WarmupBody(ApiRequest):

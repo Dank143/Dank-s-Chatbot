@@ -11,9 +11,9 @@
   const sidebar = document.getElementById('sidebar');
   if (isSidebarCollapsed && sidebar) {
     sidebar.classList.add('collapsed');
-    sidebar.style.transition = 'none !important';
+    sidebar.style.setProperty('transition', 'none', 'important');
     setTimeout(() => {
-      sidebar.style.transition = '';
+      sidebar.style.removeProperty('transition');
     }, 50);
   }
 })();

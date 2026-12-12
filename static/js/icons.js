@@ -22,8 +22,8 @@ export function getAssistantActions(ttfsMs = null, totalMs = null) {
   }
   return `
   <div class="message-actions">
-    <button class="msg-action-btn" title="Copy" onclick="copyMessage(this)">${ICON.copy}</button>
-    <button class="msg-action-btn" title="Retry" onclick="retryMessage(this)">${ICON.retry}</button>
+    <button class="msg-action-btn" title="Copy" data-action="copy-msg">${ICON.copy}</button>
+    <button class="msg-action-btn" title="Retry" data-action="retry-msg">${ICON.retry}</button>
     ${timingHtml}
   </div>`;
 }

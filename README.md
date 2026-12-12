@@ -160,6 +160,7 @@ NVIDIA_API_KEY=nvapi-...
 OLLAMA_API_KEY=...          # optional
 CLOUDFLARE_API_KEY=...      # optional
 CLOUDFLARE_ACCOUNT_ID=...   # required for Cloudflare
+USER_EMAIL=...              # Google account email used by MCP tools
 EXA_API_KEY=...             # primary search + content
 TAVILY_API_KEY=...          # secondary search + raw content
 FIRECRAWL_API_KEY=...       # final fallback and page repair

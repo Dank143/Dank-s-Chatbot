@@ -1,7 +1,7 @@
 import asyncio
 import logging
 
-from app.config import load_config
+from app.config import production_model_ids, is_production, load_config
 from app.llm import race_models, get_client, provider_create_kwargs
 from .cache import get_cached_config
 
@@ -23,7 +23,9 @@ async def should_search(query: str, history_context: str = "") -> bool:
         "- Coding, math, or logic tasks that do not require external documentation or real-time data.\n"
         "- Creative writing, formatting, translation, summarization, or brainstorming requests.\n"
         "- Subjective opinions, ethical discussions, or philosophical questions.\n"
-        "- Standard conversational greetings, small talk, or clarifications of previous messages.\n\n"
+        "- Standard conversational greetings, small talk, or clarifications of previous messages.\n"
+        "- Questions about the user's own private data: their Gmail/email, Google Calendar/schedule/events, "
+        "Google Drive/files/documents, or anything that must be looked up in their personal accounts.\n\n"
         "You MUST reply with ONLY the word \"YES\" or \"NO\". Do not explain your reasoning. Do not include punctuation."
     )
     user_content = f"Conversation so far:\n{history_context}\n\nLatest message: {query}\nSearch needed:" if history_context else f"Latest message: {query}\nSearch needed:"
@@ -55,28 +57,37 @@ async def should_search(query: str, history_context: str = "") -> bool:
             return None
 
     cfg = await get_cached_config(load_config)
-    gate_models = cfg.get("search_gate_model", {})
-    nim_model = gate_models.get("nim")
-    # ollama_model = gate_models.get("ollama")  # Legacy: Ollama Cloud disabled
-    cloudflare_model = gate_models.get("cloudflare")
-    
-    nim_task = asyncio.create_task(_fetch(get_client("nim"), nim_model, "nim")) if nim_model else None
-    # ollama_task = asyncio.create_task(_fetch(get_client("ollama"), ollama_model, "ollama")) if ollama_model else None
-    cloudflare_task = asyncio.create_task(_fetch(get_client("cloudflare"), cloudflare_model, "cloudflare")) if cloudflare_model else None
+    production = is_production(cfg)
+    prod_ids = production_model_ids(cfg) if production else []
+    if production and prod_ids:
+        nim_client = get_client("nim")
+        tasks = [asyncio.create_task(_fetch(nim_client, mid, "nim")) for mid in prod_ids]
+    else:
+        gate_models = cfg.get("search_gate_model", {})
+        nim_model = gate_models.get("nim")
+        # ollama_model = gate_models.get("ollama")  # Legacy: Ollama Cloud disabled
+        cloudflare_model = gate_models.get("cloudflare")
 
-    tasks = [t for t in (nim_task, cloudflare_task) if t]
-    
+        nim_task = asyncio.create_task(_fetch(get_client("nim"), nim_model, "nim")) if nim_model else None
+        # ollama_task = asyncio.create_task(_fetch(get_client("ollama"), ollama_model, "ollama")) if ollama_model else None
+        cloudflare_task = asyncio.create_task(_fetch(get_client("cloudflare"), cloudflare_model, "cloudflare")) if cloudflare_model else None
+
+        tasks = [t for t in (nim_task, cloudflare_task) if t]
+
     if not tasks:
-        return False
-        
+        return True
+
     import time
     start_time = time.monotonic()
-    
+
     yes_count = 0
     no_count = 0
     pending = set(tasks)
-    
-    target_yes = 2 if len(tasks) >= 3 else len(tasks)
+
+    if production and prod_ids:
+        target_yes = (len(tasks) + 1) // 2
+    else:
+        target_yes = 2 if len(tasks) >= 3 else len(tasks)
     target_no = len(tasks) - target_yes + 1 
     
     while pending:
@@ -92,10 +103,10 @@ async def should_search(query: str, history_context: str = "") -> bool:
                 res = t.result()
                 if res is True:
                     yes_count += 1
-                else:
+                elif res is False:
                     no_count += 1
             except Exception:
-                no_count += 1
+                pass
                 
         if yes_count >= target_yes:
             for t in pending:
@@ -112,6 +123,13 @@ async def should_search(query: str, history_context: str = "") -> bool:
         t.cancel()
         
     total_answered = yes_count + no_count
+    if total_answered == 0:
+        _log.warning("Search gate timed out with 0 answers. Defaults to YES.")
+        return True
+    if production and prod_ids:
+        ans = yes_count >= no_count
+        _log.info("Search gate timed out (%d YES, %d NO / %d). Using majority (tie->YES): %s", yes_count, no_count, len(tasks), "YES" if ans else "NO")
+        return ans
     if total_answered == 1:
         ans = "YES" if yes_count == 1 else "NO"
         _log.info("Search gate timed out, but 1 model answered. Using its response: %s", ans)
@@ -124,8 +142,8 @@ async def should_search(query: str, history_context: str = "") -> bool:
             _log.info("Search gate timed out, but 2 models agreed: NO")
             return False
         else:
-            _log.info("Search gate timed out, 2 models disagreed. Defaults to NO.")
-            return False
-            
-    _log.warning("Search gate timed out with 0 answers. Defaults to NO.")
-    return False
+            _log.info("Search gate timed out, 2 models disagreed. Defaults to YES.")
+            return True
+
+    _log.warning("Search gate timed out with %d YES, %d NO. Defaults to YES.", yes_count, no_count)
+    return True

@@ -120,8 +120,29 @@ def init_db() -> None:
                 FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
                 FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS file_blobs (
+                id         TEXT PRIMARY KEY,
+                filename   TEXT NOT NULL,
+                ext        TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                data       BLOB NOT NULL,
+                created_at TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_document_chunks_chat
                 ON document_chunks(chat_id, document_index, chunk_index);
+            CREATE TABLE IF NOT EXISTS scheduled_emails (
+                id          TEXT PRIMARY KEY,
+                to_addr     TEXT NOT NULL,
+                subject     TEXT NOT NULL,
+                body        TEXT NOT NULL,
+                next_run_at TEXT NOT NULL,
+                repeat      TEXT NOT NULL DEFAULT 'once',
+                enabled     INTEGER NOT NULL DEFAULT 1,
+                last_run_at TEXT,
+                last_status TEXT,
+                created_at  TEXT NOT NULL
+            );
         """)
 
 

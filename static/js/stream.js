@@ -1,33 +1,38 @@
 import { state, escHtml, scrollToBottom, chatTitleDisplay, getUsageFamily, isOutOfCredit, recordUsageCredit } from './state.js';
-import { findModelById } from './models.js?v=1.3';
+import { findModelById } from './models.js';
 import { renderMarkdown, setHighlight } from './markdown.js';
-import { finalizeStreamingMessage, showMessageError, showTruncationNotice, showStoppedNotice, searchIndicatorHtml, thinkingIndicator } from './messages.js';
+import { finalizeStreamingMessage, showMessageError, showTruncationNotice, showStoppedNotice, searchIndicatorHtml, thinkingIndicator, renderToolChip, createApprovalBatch, appendApprovalCard, setApprovalBatchReady } from './messages.js';
+
+function hostOf(u) {
+  try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; }
+}
 
 export function getSearchPanelHtml(evt) {
-  const methodIcon = (m) => m === 'failed' ? '✗' : '✓';
-  const methodClass = (m) => m === 'failed' ? 'debug-src-fail' : m === 'snippet' ? 'debug-src-snippet' : 'debug-src-ok';
-  const sourcesHtml = (evt.sources || []).map(s => `
-    <div class="debug-source ${methodClass(s.method)}">
-      <span class="debug-src-icon">${methodIcon(s.method)}</span>
-      <span class="debug-src-method">${escHtml(s.method)}</span>
-      <span class="debug-src-score">${s.score ? s.score.toFixed(3) : '—'}</span>
-      <span class="debug-src-chars">${s.chars > 0 ? s.chars + ' chars' : '—'}</span>
-      <a class="debug-src-url" href="${escHtml(s.url)}" target="_blank" rel="noopener noreferrer">${escHtml(s.url)}</a>
-    </div>`).join('');
+  // Experimental: "Relevant resources" box — usable URLs only, sorted by vector score (desc).
+  const urls = (evt.sources || [])
+    .filter(s => s.method !== 'failed' && s.url)
+    .map((s, i) => ({ url: s.url, title: (s.title || '').trim(), score: Number(s.score) || 0, i }))
+    .sort((a, b) => (b.score - a.score) || (a.i - b.i));
+  const n = urls.length;
+  const listHtml = urls.map((s, i) => `
+    <a class="rr-item" href="${escHtml(s.url)}" target="_blank" rel="noopener noreferrer" title="${escHtml(s.url)}">
+      <span class="rr-idx">${i + 1}</span>
+      <span class="rr-main">
+        <span class="rr-title">${escHtml(s.title || hostOf(s.url))}</span>
+        <span class="rr-url">${escHtml(s.url)}</span>
+      </span>
+    </a>`).join('');
 
   return `
-    <div class="search-debug-panel">
+    <div class="search-debug-panel expanded">
       <div class="debug-header" onclick="this.parentElement.classList.toggle('expanded')">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        <span>Search status:</span>
-        <span class="debug-got-ctx ${evt.got_context ? 'ok' : 'fail'}">${evt.got_context ? 'context injected' : 'no context'}</span>
+        <span>Relevant resources:</span>
+        <span class="debug-got-ctx ${n ? 'ok' : 'fail'}">found ${n} URL${n === 1 ? '' : 's'}</span>
         <span class="debug-chevron">▸</span>
       </div>
       <div class="debug-body">
-        <div class="debug-row"><span class="debug-key">Query</span><span class="debug-val">${escHtml(evt.query || '—')}</span></div>
-        <div class="debug-row"><span class="debug-key">Engine</span><span class="debug-val">${escHtml(evt.engine || '—')}</span></div>
-        <div class="debug-row"><span class="debug-key">Rerank</span><span class="debug-val ${evt.rerank === 'embed' ? '' : 'warn'}">${evt.rerank === 'embed' ? 'Score (higher = more relevant)' : 'keyword'}${evt.degraded ? ' · ' + escHtml(evt.degraded) : ''}</span></div>
-        <div class="debug-sources">${sourcesHtml || '<div class="debug-source debug-src-fail"><span class="debug-src-icon">✗</span><span>No URLs found</span></div>'}</div>
+        <div class="debug-sources">${listHtml || '<div class="debug-source debug-src-fail"><span>No URLs found</span></div>'}</div>
       </div>
     </div>`;
 }
@@ -35,6 +40,108 @@ export function getSearchPanelHtml(evt) {
 function renderDebugPanel(wrapper, evt) {
   const body = wrapper.querySelector('.message-body') || wrapper;
   body.insertAdjacentHTML('beforeend', getSearchPanelHtml(evt));
+}
+
+// ── Thinking-mode panel (collapsible, same look as the context-inject bar) ──────────────
+const THINK_ICON = { running: '…', done: '✓', failed: '✗', timeout: '⏱' };
+const BRAIN_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg>`;
+
+function thinkSummary(m) {
+  const total = m.instances.length;
+  const done = m.instances.filter(i => i.status === 'done').length;
+  const finished = m.instances.filter(i => i.status !== 'running').length;
+  if (m.phase === 'racing') return `${finished}/${total} instances finished`;
+  if (m.phase === 'grace') return `${done}/${total} finished · others stop in ${m.graceSeconds ?? 15}s`;
+  if (m.phase === 'merging') return `Merging ${done} answers`;
+  if (!done) return 'No answer produced';
+  return m.merged ? `Merged ${done} of ${total} answers` : 'Used 1 answer';
+}
+
+function thinkPanelInner(m) {
+  const rows = m.instances.map(i => {
+    const status = i.status || 'running';
+    const meta = [
+      status === 'running' ? 'running' : `${(i.elapsed_ms / 1000).toFixed(1)}s`,
+      status === 'failed' ? 'failed' : status === 'timeout' ? 'timed out' : '',
+      i.searched ? 'searched' : '',
+    ].filter(Boolean).join(' · ');
+    const draft = i.content ? escHtml(i.content) : escHtml(i.error || (status === 'running' ? 'Still working…' : 'No output'));
+    return `
+      <div class="think-inst think-inst-${status}" data-index="${i.index}">
+        <div class="think-inst-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="think-inst-icon">${THINK_ICON[status] || '…'}</span>
+          <span>Instance ${i.index + 1}</span>
+          <span class="think-inst-meta">${meta}</span>
+          <span class="debug-chevron">▸</span>
+        </div>
+        <div class="think-inst-draft">${draft}</div>
+      </div>`;
+  }).join('');
+  return `
+    <div class="debug-header" onclick="this.parentElement.classList.toggle('expanded')">
+      ${BRAIN_SVG}
+      <span>Thinking:</span>
+      <span class="debug-got-ctx ${m.phase === 'done' ? 'ok' : 'busy'}">${escHtml(thinkSummary(m))}</span>
+      <span class="debug-chevron">▸</span>
+    </div>
+    <div class="debug-body">${rows}</div>`;
+}
+
+export function getThinkPanelHtml(think) {
+  const model = {
+    phase: 'done',
+    merged: !!think.merged,
+    instances: (think.instances || []).map(i => ({ ...i })),
+  };
+  return `<div class="think-ensemble-panel">${thinkPanelInner(model)}</div>`;
+}
+
+// Split markdown at safe double-newline boundaries outside fenced code / $$ math blocks.
+function findSafeMarkdownBoundary(text) {
+  let inFence = false;
+  let fenceChar = '';
+  let inMath = false;
+  let lastSafe = 0;
+  let pos = 0;
+  while (pos < text.length) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const trimmed = text.slice(pos, lineEnd).trim();
+    if (!inMath && (trimmed.startsWith('```') || trimmed.startsWith('~~~'))) {
+      const ch = trimmed[0];
+      if (!inFence) { inFence = true; fenceChar = ch; }
+      else if (ch === fenceChar && trimmed.replace(new RegExp(`^${ch}+`), '').trim() === '') { inFence = false; }
+    } else if (!inFence && trimmed === '$$') {
+      inMath = !inMath;
+    } else if (!inFence && !inMath && trimmed === '' && nl !== -1) {
+      lastSafe = nl + 1;
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return lastSafe;
+}
+
+function renderStreamingMarkdown(container, rawText, withCursor = false) {
+  let frozenEl = container.querySelector(':scope > .md-frozen');
+  let tailEl = container.querySelector(':scope > .md-tail');
+  if (!frozenEl || !tailEl) {
+    container.innerHTML = '<div class="md-frozen" style="display:contents"></div><div class="md-tail" style="display:contents"></div>';
+    frozenEl = container.firstElementChild;
+    tailEl = container.lastElementChild;
+    container._frozenLen = 0;
+  }
+  const prevFrozen = container._frozenLen || 0;
+  const safeBoundary = findSafeMarkdownBoundary(rawText);
+  if (safeBoundary > prevFrozen) {
+    const newlyFrozen = rawText.slice(prevFrozen, safeBoundary);
+    if (newlyFrozen) {
+      frozenEl.insertAdjacentHTML('beforeend', renderMarkdown(newlyFrozen));
+    }
+    container._frozenLen = safeBoundary;
+  }
+  const tailText = rawText.slice(container._frozenLen || 0);
+  tailEl.innerHTML = (tailText ? renderMarkdown(tailText) : '') + (withCursor ? '<span class="streaming-cursor"></span>' : '');
 }
 
 // Stream SSE reply into assistant bubble: parse events, throttle markdown, handle abort.
@@ -51,14 +158,48 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
   let t0 = performance.now();
   let ttfsMs = null;
   let creditRecorded = false;
-  const modelLabel = findModelById(body.model)?.name || body.model;
+  const modelObj = findModelById(body.model);
+  const modelLabel = modelObj?.name || body.model;
   if (isOutOfCredit(modelLabel)) {
-    const familyLabel = { gpt: 'GPT', claude: 'Claude', gemini: 'Gemini' }[getUsageFamily(modelLabel)] || 'This model';
+    const familyLabel = { gpt: 'GPT', claude: 'Claude', gemini: 'Gemini', nemotron: 'Nemotron' }[getUsageFamily(modelLabel)] || 'This model';
     body = {
       ...body,
       credit_exhausted_error: `${familyLabel} usage credit exhausted (100,000 / 100,000). Quota resets daily at 00:00 UTC. Please select a different model.`,
     };
   }
+  let thinkModel = null;
+  let thinkPanel = null;
+  let thinkPaintTimer = null;
+  let lastThinkPaint = 0;
+  const THINK_PAINT_INTERVAL = 100;
+  const paintThinkNow = () => {
+    if (!thinkModel) return;
+    if (!thinkPanel) {
+      const body = assistantWrapper.querySelector('.message-body') || assistantWrapper;
+      body.insertAdjacentHTML('beforeend', '<div class="think-ensemble-panel"></div>');
+      thinkPanel = body.lastElementChild;
+    }
+    const open = [...thinkPanel.querySelectorAll('.think-inst.open')].map(el => el.dataset.index);
+    thinkPanel.innerHTML = thinkPanelInner(thinkModel);
+    open.forEach(i => thinkPanel.querySelector(`.think-inst[data-index="${i}"]`)?.classList.add('open'));
+    lastThinkPaint = performance.now();
+    if (state.autoScroll) scrollToBottom();
+  };
+  const paintThink = () => {
+    if (thinkPaintTimer) return;
+    const delay = Math.max(0, THINK_PAINT_INTERVAL - (performance.now() - lastThinkPaint));
+    thinkPaintTimer = setTimeout(() => {
+      thinkPaintTimer = null;
+      requestAnimationFrame(paintThinkNow);
+    }, delay);
+  };
+  const finishThink = () => {
+    if (thinkPaintTimer) { clearTimeout(thinkPaintTimer); thinkPaintTimer = null; }
+    if (!thinkModel || thinkModel.phase === 'done') return;
+    thinkModel.phase = 'done';
+    thinkModel.instances.forEach(i => { if (i.status === 'running') i.status = 'timeout'; });
+    paintThinkNow();
+  };
   const recordCreditOnce = () => {
     if (creditRecorded) return;
     const totalChars = raw.length + thinkRaw.length;
@@ -77,7 +218,7 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
       : (body.content || '').length;
     const inputChars = fallbackUserChars + extractedDocChars;
     const imageCount = Array.isArray(body.images) ? body.images.length : 0;
-    recordUsageCredit(modelLabel, totalChars, body.reasoning_effort, {
+    recordUsageCredit(modelObj || modelLabel, totalChars, body.reasoning_effort, {
       inputChars,
       imageCount,
       unextractedFileCount,
@@ -108,6 +249,17 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
     const decoder = new TextDecoder();
     let buf = '';
     const streamBubble = assistantWrapper.querySelector('.bubble');
+    const msgBody = streamBubble?.parentNode || assistantWrapper.querySelector('.message-body');
+    const insertInBody = (el) => {
+      if (!msgBody) return;
+      const debugPanel = msgBody.querySelector('.search-debug-panel');
+      if (debugPanel) msgBody.insertBefore(el, debugPanel);
+      else msgBody.appendChild(el);
+    };
+    let activeBubble = streamBubble;
+    let activeRaw = '';
+    let activeToolBox = null;
+    let activeApprovalBatch = null;
     let thinkRenderScheduled = false, lastThinkRender = 0;
     let deltaRenderScheduled = false, lastDeltaRender = 0;
     const RENDER_INTERVAL = 200;  // ms between re-parses; final full render at 'done'
@@ -122,7 +274,12 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
             try {
               const evt = JSON.parse(line.slice(6));
               if (evt.type === 'error') { showMessageError(assistantWrapper, evt.message, ttfsMs, performance.now() - t0); finalized = true; }
-              else if (evt.type === 'done') { setHighlight(true); finalizeStreamingMessage(assistantWrapper, ttfsMs, performance.now() - t0); finalized = true; }
+              else if (evt.type === 'done') {
+                if (activeApprovalBatch) setApprovalBatchReady(activeApprovalBatch);
+                setHighlight(true);
+                finalizeStreamingMessage(assistantWrapper, ttfsMs, performance.now() - t0);
+                finalized = true;
+              }
             } catch {
               // ignore
             }
@@ -136,7 +293,8 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
       buf = lines.pop();
       for (const line of lines) {
         if (!line.startsWith('data: ')) continue;
-        const evt = JSON.parse(line.slice(6));
+        let evt;
+        try { evt = JSON.parse(line.slice(6)); } catch { continue; }
         if (evt.type === 'meta') {
           if (userWrapper && evt.user_msg_id) userWrapper.dataset.msgId = evt.user_msg_id;
           if (onMeta) onMeta(evt.user_msg_id);
@@ -144,16 +302,68 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
           if (streamBubble) {
             streamBubble.querySelector('.thinking-indicator')?.remove();
             let ind = streamBubble.querySelector('.search-indicator');
-            if (!ind) { ind = document.createElement('div'); ind.className = 'search-indicator'; streamBubble.prepend(ind); }
-            ind.innerHTML = searchIndicatorHtml(evt.query);
+            if (ind) ind.outerHTML = searchIndicatorHtml();
+            else streamBubble.insertAdjacentHTML('afterbegin', searchIndicatorHtml());
+          }
+        } else if (evt.type === 'tool_call' || evt.type === 'tool_result' || evt.type === 'tool_approval') {
+          if (msgBody) {
+            if (activeBubble) {
+              activeBubble.querySelector('.thinking-indicator')?.remove();
+              activeBubble.querySelector('.streaming-cursor')?.remove();
+              if (!activeRaw.trim()) activeBubble.remove();
+              else activeBubble.innerHTML = renderMarkdown(activeRaw);
+              activeBubble = null;
+              activeRaw = '';
+            }
+            let chip = msgBody.querySelector(`.tool-chip[data-call-id="${CSS.escape(evt.id)}"]`);
+            if (!chip) {
+              if (!activeToolBox) {
+                activeToolBox = document.createElement('div');
+                activeToolBox.className = 'tool-activity';
+                insertInBody(activeToolBox);
+              }
+              chip = document.createElement('div');
+              chip.dataset.callId = evt.id;
+              activeToolBox.appendChild(chip);
+            }
+            renderToolChip(chip, evt.type === 'tool_approval' ? { ...evt, pending: true } : evt);
+            if (evt.type === 'tool_approval') {
+              if (!activeApprovalBatch) {
+                activeApprovalBatch = createApprovalBatch();
+                insertInBody(activeApprovalBatch);
+              }
+              appendApprovalCard(activeApprovalBatch, evt, chip);
+            }
+            if (state.autoScroll) scrollToBottom();
           }
         } else if (evt.type === 'search_debug') {
           renderDebugPanel(assistantWrapper, evt);
-          if (streamBubble) {
-            streamBubble.querySelector('.search-indicator')?.remove();
-            streamBubble.querySelector('.thinking-indicator')?.remove();
-            streamBubble.insertAdjacentHTML('afterbegin', thinkingIndicator());
+          if (!activeBubble && msgBody) {
+            activeBubble = document.createElement('div');
+            activeBubble.className = 'bubble';
+            activeBubble.dataset.raw = '';
+            insertInBody(activeBubble);
           }
+          if (activeBubble) {
+            activeBubble.querySelector('.search-indicator')?.remove();
+            activeBubble.querySelector('.thinking-indicator')?.remove();
+            if (!activeRaw.trim()) activeBubble.insertAdjacentHTML('afterbegin', thinkingIndicator());
+          }
+        } else if (evt.type === 'think_start') {
+          thinkModel = {
+            phase: 'racing', merged: false,
+            instances: Array.from({ length: evt.count }, (_, i) => ({ index: i, status: 'running' })),
+          };
+          paintThink();
+        } else if (evt.type === 'think_instance') {
+          if (thinkModel) {
+            thinkModel.instances[evt.index] = { ...evt };
+            paintThink();
+          }
+        } else if (evt.type === 'think_grace') {
+          if (thinkModel) { thinkModel.phase = 'grace'; thinkModel.graceSeconds = evt.seconds; paintThink(); }
+        } else if (evt.type === 'think_merging') {
+          if (thinkModel) { thinkModel.phase = 'merging'; thinkModel.merged = true; paintThink(); }
         } else if (evt.type === 'title') {
           chatTitleDisplay.textContent = evt.title;
           const chat = state.chats.find(c => c.id === state.activeChatId);
@@ -194,7 +404,7 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
                   if (!streamFinished) {
                     const activeBlock = assistantWrapper.querySelector('.think-block.streaming .think-content');
                     if (activeBlock) {
-                      activeBlock.innerHTML = renderMarkdown(thinkRaw);
+                      renderStreamingMarkdown(activeBlock, thinkRaw, false);
                       if (state.autoScroll) scrollToBottom();
                     }
                   }
@@ -215,12 +425,22 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
             if (content) content.innerHTML = renderMarkdown(thinkRaw);
           }
         } else if (evt.type === 'delta') {
+          finishThink();
           if (ttfsMs === null) ttfsMs = performance.now() - t0;
-          streamBubble?.querySelector('.search-indicator')?.remove();
-          streamBubble?.querySelector('.thinking-indicator')?.remove();
+          activeToolBox = null;
+          if (!activeBubble && msgBody) {
+            activeBubble = document.createElement('div');
+            activeBubble.className = 'bubble';
+            activeBubble.dataset.raw = '';
+            insertInBody(activeBubble);
+          }
+          activeBubble?.querySelector('.search-indicator')?.remove();
+          activeBubble?.querySelector('.thinking-indicator')?.remove();
           raw += evt.content;
-          if (streamBubble) {
-            streamBubble.dataset.raw = raw;
+          activeRaw += evt.content;
+          if (activeBubble) {
+            const targetBubble = activeBubble;
+            targetBubble.dataset.raw = activeRaw;
             // Throttle markdown re-parsing to avoid O(n²) on long replies.
             if (!deltaRenderScheduled) {
               deltaRenderScheduled = true;
@@ -229,8 +449,8 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
                 requestAnimationFrame(() => {
                   deltaRenderScheduled = false;
                   lastDeltaRender = performance.now();
-                  if (!streamFinished) {
-                    streamBubble.innerHTML = renderMarkdown(streamBubble.dataset.raw) + '<span class="streaming-cursor"></span>';
+                  if (!streamFinished && targetBubble.isConnected) {
+                    renderStreamingMarkdown(targetBubble, targetBubble.dataset.raw, true);
                     if (state.autoScroll) scrollToBottom();
                   }
                 });
@@ -238,6 +458,8 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
             }
           }
         } else if (evt.type === 'done') {
+          if (activeApprovalBatch) setApprovalBatchReady(activeApprovalBatch);
+          finishThink();
           if (evt.asst_msg_id) assistantWrapper.dataset.msgId = evt.asst_msg_id;
           streamFinished = true;
           recordCreditOnce();
@@ -249,6 +471,7 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
           if (evt.finish_reason === 'length') showTruncationNotice(assistantWrapper);
           // Keep reading after 'done' — title event may follow.
         } else if (evt.type === 'error') {
+          finishThink();
           streamFinished = true;
           showMessageError(assistantWrapper, evt.message, ttfsMs, performance.now() - t0);
           finished = true;
@@ -300,5 +523,7 @@ export async function streamAssistant(endpoint, body, userWrapper, assistantWrap
     } else {
       showMessageError(assistantWrapper, err.message, ttfsMs, performance.now() - t0);
     }
+  } finally {
+    finishThink();
   }
 }
